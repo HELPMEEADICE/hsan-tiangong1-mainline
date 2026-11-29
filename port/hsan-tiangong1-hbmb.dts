@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/dts-v1/;
+
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+
+/ {
+	model = "HSAN Tiangong1 HBMB (600)";
+	compatible = "hsan,tiangong1-hbmb", "hsan,tiangong1";
+	#address-cells = <1>;
+	#size-cells = <1>;
+	interrupt-parent = <&gic>;
+
+	aliases {
+		serial0 = &console_uart;
+	};
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+		bootargs = "earlycon=pl011,mmio32,0x10119000 console=ttyAMA0,115200 ignore_loglevel earlyprintk rdinit=/init nosmp";
+	};
+
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x80000000 0x0c600000>;
+		/* Skip the vendor monitor, flash information and alignment gap. */
+		linux,usable-memory = <0x80400000 0x0c200000>;
+	};
+
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		cpu@0 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a9";
+			reg = <0>;
+		};
+	};
+
+	gic: interrupt-controller@11301000 {
+		compatible = "arm,cortex-a9-gic";
+		interrupt-controller;
+		#interrupt-cells = <3>;
+		#address-cells = <0>;
+		reg = <0x11301000 0x1000>, <0x11300100 0x100>;
+	};
+
+	timer_clk: clock-timer {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <287500000>;
+	};
+
+	timer@11300200 {
+		compatible = "arm,cortex-a9-global-timer";
+		reg = <0x11300200 0x20>;
+		interrupts = <GIC_PPI 11 (GIC_CPU_MASK_SIMPLE(2) | IRQ_TYPE_EDGE_RISING)>;
+		clocks = <&timer_clk>;
+	};
+
+	/* This port runs at the baud rate set up by U-Boot. */
+	console_uart: serial@10119000 {
+		compatible = "arm,sbsa-uart";
+		reg = <0x10119000 0x1000>;
+		interrupts = <GIC_SPI 10 IRQ_TYPE_LEVEL_HIGH>;
+		current-speed = <115200>;
+	};
+
+	watchdog_clk: clock-watchdog {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <50000000>;
+	};
+
+	/* U-Boot leaves this watchdog armed. The kernel takes over keepalives. */
+	watchdog@10128000 {
+		compatible = "snps,dw-wdt";
+		reg = <0x10128000 0x1000>;
+		interrupts = <GIC_SPI 48 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&watchdog_clk>, <&watchdog_clk>;
+		clock-names = "tclk", "pclk";
+	};
+};
