@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include "hsan-tiangong1-hbmb-stage3.dts"
+#include <dt-bindings/clock/hisilicon,hsan-crg.h>
+#include <dt-bindings/reset/hisilicon,hsan-crg.h>
+
+/ {
+	ethernet@12080000 {
+		compatible = "hisilicon,hsan-hbmb-pie-v300";
+		reg = <0x12080000 0x10000>, <0x14400000 0x10000>,
+		      <0x14600000 0x1000>, <0x15200000 0x1000>,
+		      <0x15000000 0x1000>, <0x15100000 0x1000>,
+		      <0x16100000 0x51000>, <0x16400000 0x43000>,
+		      <0x15280000 0x1000>;
+		reg-names = "pie", "gemac", "mdio", "eqm", "datapath",
+			    "fam", "ifc", "opp", "eps";
+		clocks = <&crg HSAN_CLK_PIE>, <&crg HSAN_CLK_GEMAC2>,
+			 <&crg HSAN_CLK_MDIO0>;
+		clock-names = "pie", "gemac", "mdio";
+		resets = <&crg HSAN_RST_LSW_COMM>, <&crg HSAN_RST_LSW_DATAPATH>,
+			 <&crg HSAN_RST_PIE>;
+		reset-names = "switch-comm", "switch-datapath", "pie";
+		memory-region = <&{/reserved-memory/switch-queues@90000000}>;
+		hisilicon,hw-version = <0x310>;
+		hisilicon,port = <10>;
+		phy-mode = "gmii";
+		phy-handle = <&hbmb_phy3>;
+
+		mdio {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			hbmb_phy3: ethernet-phy@3 {
+				compatible = "ethernet-phy-ieee802.3-c22";
+				reg = <3>;
+			};
+		};
+	};
+};
+
+&crg {
+	reg = <0x10108000 0x1000>, <0x14000000 0x2000>,
+	      <0x1191b000 0x1000>, <0x18200000 0x400>,
+	      <0x14980000 0x100>, <0x10113000 0x1000>;
+	reg-names = "peri", "itf", "fastio-n", "global", "lsw", "comm";
+};

@@ -1,9 +1,10 @@
 # HSAN Tiangong1 Mainline Linux
 
-海思 HSAN Tiangong1 HBMB（板号 600）的主线 Linux 移植。已在实机上通过 U-Boot TFTP 启动 Linux 6.18.65 与 BusyBox 1.37.0。Stage 3 接入只读 FMC SPI-NAND、硬件 ECC 和原厂 11 个分区，全片读回的分区 SHA-256 均与原厂备份一致。
+海思 HSAN Tiangong1 HBMB（板号 600）的主线 Linux 移植。已在实机上通过 U-Boot TFTP 启动 Linux 6.18.65 与 BusyBox 1.37.0。Stage 3 接入只读 FMC SPI-NAND、硬件 ECC 和原厂 11 个分区，全片读回的分区 SHA-256 均与原厂备份一致。Stage 4 接入 LAN2 的 GEMAC2、MDIO0 PHY 3 和 PIE v300。
 
-Mainline Linux bring-up for the HSAN Tiangong1 HBMB board (ID 600). Stage 3 adds read-only FMC SPI-NAND with hardware ECC and verifies all 11 factory partitions against the U-Boot backup.
+Mainline Linux bring-up for the HSAN Tiangong1 HBMB board (ID 600). Stage 3 adds read-only FMC SPI-NAND with hardware ECC and verifies all 11 factory partitions against the U-Boot backup. Stage 4 adds the GEMAC2 gigabit path on LAN2.
 
+- [Stage 4 GEMAC2 千兆以太网与 PIE DMA](docs/stage4.md)
 - [Stage 3 只读 SPI-NAND、ECC 与全盘校验](docs/stage3.md)
 - [Stage 2 里程碑与实机日志摘录](docs/stage2.md)
 - [Stage 1 板级参数、实机结果与外设计划](docs/bringup.md)
@@ -18,13 +19,18 @@ Mainline Linux bring-up for the HSAN Tiangong1 HBMB board (ID 600). Stage 3 adds
 bash port/build.sh
 bash port/stage2/build.sh
 bash port/stage3/build.sh
+bash port/stage4/build.sh
 ```
 
 第一个脚本生成 Stage 1 基线和 `build/artifacts/` 回退产物。第二个脚本复用基线配置与 initramfs，在 `build/stage2/artifacts/` 生成 `uImage-hbmb-stage2`、完整内存和低内存 DTB，以及 SHA-256 清单。构建时会通过 Cortex-A9 QEMU 检查静态 BusyBox 的必需 applet。默认使用 `qemu-arm`，也支持 `qemu-arm-static` 或通过 `QEMU_ARM` 指定路径。
 
 第三个脚本在 `build/stage3/` 构建独立的内核源码副本，并将 Stage 3 镜像、DTB 和 SHA-256 清单存入 `build/stage3/artifacts/`。编译实机校验工具需要用户态工具链的 `<mtd/mtd-user.h>` 提供 `MEMREAD` 接口。
 
+Stage 4 的镜像、DTB 和 SHA-256 清单位于 `build/stage4/artifacts/`。
+
 ## RAM 启动
+
+Stage 4 从 LAN2 启动，使用 Windows 串口主机执行双向 ICMP 与 DMA 负载验证。完整命令见 [Stage 4 文档](docs/stage4.md)。
 
 对于 Stage 3，准备该设备的 11 个分区备份和记录 SHA-256 的 `backup/SHA256SUMS.txt`。以下命令从 U-Boot 提示符启动，在板上比对分区摘要并读取 ECC、坏块和只读保护状态，最后软重启回到 U-Boot。验证脚本需要 Python 3.11 或更新版本，串口输出保存到 `stage3.log`。
 
