@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include "hsan-tiangong1-hbmb-stage2.dts"
+#include <dt-bindings/clock/hisilicon,hsan-crg.h>
+#include <dt-bindings/reset/hisilicon,hsan-crg.h>
+
+/ {
+	fmc@102a0000 {
+		compatible = "hisilicon,hsan-fmc-spinand";
+		reg = <0x102a0000 0x1000>, <0x10800000 0x100000>;
+		reg-names = "control", "buffer";
+		clocks = <&crg HSAN_CLK_NFC>, <&crg HSAN_CLK_SFC>;
+		clock-names = "nfc", "sfc";
+		resets = <&crg HSAN_RST_FMC_PHY>, <&crg HSAN_RST_FMC_SFC>;
+		reset-names = "phy", "sfc";
+		hisilicon,chip-select = <1>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "esbc0_a";
+				reg = <0 0x80000>;
+				read-only;
+			};
+
+			partition@80000 {
+				label = "uboota";
+				reg = <0x80000 0x100000>;
+				read-only;
+			};
+
+			partition@180000 {
+				label = "ubootb";
+				reg = <0x180000 0x100000>;
+				read-only;
+			};
+
+			partition@280000 {
+				label = "enva";
+				reg = <0x280000 0x80000>;
+				read-only;
+			};
+
+			partition@300000 {
+				label = "envb";
+				reg = <0x300000 0x80000>;
+				read-only;
+			};
+
+			partition@380000 {
+				label = "kernela";
+				reg = <0x380000 0x800000>;
+				read-only;
+			};
+
+			partition@b80000 {
+				label = "kernelb";
+				reg = <0xb80000 0x800000>;
+				read-only;
+			};
+
+			partition@1380000 {
+				label = "rootfsa";
+				reg = <0x1380000 0x2000000>;
+				read-only;
+			};
+
+			partition@3380000 {
+				label = "rootfsb";
+				reg = <0x3380000 0x2000000>;
+				read-only;
+			};
+
+			partition@5380000 {
+				label = "pstore";
+				reg = <0x5380000 0x80000>;
+				read-only;
+			};
+
+			partition@5400000 {
+				label = "exapp";
+				reg = <0x5400000 0xac00000>;
+				read-only;
+			};
+		};
+	};
+};

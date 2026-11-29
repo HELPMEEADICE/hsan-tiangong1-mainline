@@ -1,0 +1,36 @@
+diff --git a/arch/arm/boot/dts/hisilicon/Makefile b/arch/arm/boot/dts/hisilicon/Makefile
+--- a/arch/arm/boot/dts/hisilicon/Makefile
++++ b/arch/arm/boot/dts/hisilicon/Makefile
+@@ -14,4 +14,5 @@ dtb-$(CONFIG_ARCH_SD5203) += \
+ dtb-$(CONFIG_ARCH_HISI) += hsan-tiangong1-hbmb.dtb
+ dtb-$(CONFIG_ARCH_HSAN) += \
+-	hsan-tiangong1-hbmb-stage2.dtb \
+-	hsan-tiangong1-hbmb-stage2-lowmem.dtb
++	hsan-tiangong1-hbmb-stage2.dtb \
++	hsan-tiangong1-hbmb-stage2-lowmem.dtb \
++	hsan-tiangong1-hbmb-stage3.dtb
+diff --git a/drivers/mtd/nand/Kconfig b/drivers/mtd/nand/Kconfig
+--- a/drivers/mtd/nand/Kconfig
++++ b/drivers/mtd/nand/Kconfig
+@@ -8,3 +8,11 @@ config MTD_NAND_CORE
++config MTD_HSAN_FMC
++	bool "HSAN FMC read-only SPI-NAND support"
++	depends on ARCH_HSAN && HAS_DMA
++	select MTD_OF_PARTS
++	help
++	  Read the HBMB boot flash using the HSAN FMC's DMA and hardware ECC.
++	  This driver only supports the firmware-initialized UNIM UM19A1HISW.
++
+ source "drivers/mtd/nand/onenand/Kconfig"
+ source "drivers/mtd/nand/raw/Kconfig"
+ source "drivers/mtd/nand/spi/Kconfig"
+diff --git a/drivers/mtd/nand/Makefile b/drivers/mtd/nand/Makefile
+--- a/drivers/mtd/nand/Makefile
++++ b/drivers/mtd/nand/Makefile
+@@ -3,5 +3,6 @@
+ nandcore-objs := core.o bbt.o
+ obj-$(CONFIG_MTD_NAND_CORE) += nandcore.o
++obj-$(CONFIG_MTD_HSAN_FMC) += hsan-fmc.o
+ obj-$(CONFIG_MTD_NAND_ECC_MEDIATEK) += ecc-mtk.o
+ obj-$(CONFIG_MTD_NAND_ECC_REALTEK) += ecc-realtek.o
+ obj-$(CONFIG_SPI_QPIC_SNAND) += qpic_common.o
