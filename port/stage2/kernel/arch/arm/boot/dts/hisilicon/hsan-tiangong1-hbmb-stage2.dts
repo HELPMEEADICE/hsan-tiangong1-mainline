@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include "hsan-tiangong1-hbmb.dts"
+
+/ {
+	chosen {
+		bootargs = "earlycon=pl011,mmio32,0x10119000 console=ttyAMA0,115200 rdinit=/init cma=0";
+	};
+
+	memory@80000000 {
+		reg = <0x80000000 0x20000000>;
+		/* zImage must decompress after the monitor and flash information. */
+		linux,usable-memory = <0x80200000 0x1fe00000>;
+	};
+
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		firmware@80000000 {
+			reg = <0x80000000 0x200000>;
+			no-map;
+		};
+
+		flash-info@80200000 {
+			reg = <0x80200000 0x4000>;
+		};
+
+		wifi@8e000000 {
+			reg = <0x8e000000 0x400000>;
+			no-map;
+		};
+
+		switch-queues@90000000 {
+			reg = <0x90000000 0x2400000>;
+			no-map;
+		};
+
+		flow-table@99000000 {
+			reg = <0x99000000 0x410000>;
+			no-map;
+		};
+
+		fermion@99800000 {
+			reg = <0x99800000 0x400000>;
+			no-map;
+		};
+
+		npu@99c00000 {
+			reg = <0x99c00000 0x500000>;
+			no-map;
+		};
+	};
+
+	cpus {
+		enable-method = "hisilicon,hsan_smp";
+
+		cpu@1 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a9";
+			reg = <1>;
+		};
+	};
+
+	scu@11300000 {
+		compatible = "arm,cortex-a9-scu";
+		reg = <0x11300000 0x100>;
+	};
+
+	system-controller@10100000 {
+		compatible = "hisilicon,hsan-sysctrl";
+		reg = <0x10100000 0x1000>;
+	};
+
+	timer@11300600 {
+		compatible = "arm,cortex-a9-twd-timer";
+		reg = <0x11300600 0x20>;
+		interrupts = <GIC_PPI 13 (GIC_CPU_MASK_SIMPLE(2) | IRQ_TYPE_EDGE_RISING)>;
+		clocks = <&timer_clk>;
+	};
+
+	apb_clk: clock-apb {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <100000000>;
+	};
+
+	crg: clock-controller@10108000 {
+		compatible = "hisilicon,hsan-crg";
+		reg = <0x10108000 0x1000>, <0x14000000 0x2000>,
+		      <0x1191b000 0x1000>, <0x18200000 0x400>;
+		reg-names = "peri", "itf", "fastio-n", "global";
+		clocks = <&apb_clk>, <&watchdog_clk>;
+		clock-names = "apb", "ref50m";
+		#clock-cells = <1>;
+		#reset-cells = <1>;
+	};
+
+};

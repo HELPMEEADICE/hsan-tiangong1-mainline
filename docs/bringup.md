@@ -35,7 +35,7 @@
 
 ## 外设计划
 
-1. 实现 CPU1 启动与基础 CRG/复位控制，验证双核、IPI、定时器和看门狗。
+1. CPU1、基础 CRG/复位控制、完整内存和软重启已实机验证，见 [Stage 2 里程碑](stage2.md)。
 2. 实现只读 SPI-NAND，核对坏块处理、ECC 计数和原厂分区。
 3. 先为 GEMAC2 打通 PIE、MDIO 和 DMA 收发，再验证 ping 与 iperf3。
 4. 核对 LED 与按键 GPIO。原厂 HBMB DTS 中 PCIe0 为禁用状态，后续根据实板配置验证。

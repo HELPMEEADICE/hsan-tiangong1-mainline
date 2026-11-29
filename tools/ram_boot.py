@@ -2,6 +2,7 @@
 
 import argparse
 import concurrent.futures
+import contextlib
 import ipaddress
 import logging
 import pathlib
@@ -49,7 +50,7 @@ class Console:
             self.record(data)
             received.extend(data)
             if stop_autoboot and not interrupted and re.search(AUTOBOOT, received):
-                self.send(b"ty", "autoboot stop")
+                self.send(b"ty\r", "autoboot stop")
                 interrupted = True
             if re.search(pattern, received):
                 return bytes(received)
@@ -74,18 +75,17 @@ class Console:
             raise RuntimeError(f"RAM CRC32 did not match {image.name}")
 
 
-def boot(console, directory, image_name, host_ip, board_ip, preflight_only, hold_seconds):
-    console.send(b"\x03", "prompt probe")
-    console.wait_for(UBOOT, 3)
+def load_and_boot(console, directory, image_name, dtb_name, host_ip, board_ip,
+                  preflight_only=False, fdt_high="0x8c600000"):
     for command in (
         f"setenv ipaddr {board_ip}",
         f"setenv serverip {host_ip}",
         "setenv autostart no",
-        "setenv fdt_high 0x8c600000",
+        f"setenv fdt_high {fdt_high}",
     ):
         console.uboot(command)
     console.transfer(0x86000000, directory / image_name)
-    console.transfer(0x85800000, directory / DTB)
+    console.transfer(0x85800000, directory / dtb_name)
     probe = console.uboot("bootm start 0x86000000 - 0x85800000", timeout=12)
     for marker in (b"Booting kernel from Legacy Image", b"Verifying Checksum ... OK", b"Booting using the fdt blob"):
         if marker not in probe:
@@ -98,6 +98,15 @@ def boot(console, directory, image_name, host_ip, board_ip, preflight_only, hold
     output = console.wait_for(rb"(?m)^" + SHELL, 110, stop_autoboot=True)
     if PANIC in output:
         raise RuntimeError("Kernel reported a panic before reaching the shell")
+    return output
+
+
+def boot(console, directory, image_name, host_ip, board_ip, preflight_only, hold_seconds):
+    console.send(b"\x03", "prompt probe")
+    console.wait_for(UBOOT, 3)
+    load_and_boot(console, directory, image_name, DTB, host_ip, board_ip, preflight_only)
+    if preflight_only:
+        return
 
     for command in ("uname -a", "cat /proc/cpuinfo", "free -m", "cat /proc/interrupts", "dmesg"):
         console.send(command.encode() + b"\r", command)
@@ -109,11 +118,42 @@ def boot(console, directory, image_name, host_ip, board_ip, preflight_only, hold
     console.note("Mainline shell interactive and stable")
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def add_connection_arguments(parser):
     parser.add_argument("--serial-port", required=True, help="COM4 or /dev/ttyUSB0, for example")
     parser.add_argument("--host-ip", required=True, type=ipaddress.IPv4Address, help="Local wired TFTP address")
     parser.add_argument("--board-ip", required=True, type=ipaddress.IPv4Address, help="Temporary U-Boot address")
+
+
+@contextlib.contextmanager
+def ram_session(directory, log_path, serial_port, host_ip):
+    logging.basicConfig(level=logging.WARNING)
+    server = tftpy.TftpServer(str(directory), upload_open=lambda *_: None, flock=False)
+    port = serial.Serial(
+        port=None, baudrate=115200, bytesize=8, parity="N", stopbits=1,
+        timeout=0.15, write_timeout=2, xonxoff=False, rtscts=False, dsrdtr=False,
+    )
+    port.port = serial_port
+    port.dtr = port.rts = False
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+        serving = executor.submit(server.listen, str(host_ip), 69, 1)
+        try:
+            deadline = time.monotonic() + 5
+            while not server.is_running.wait(0.1):
+                if serving.done():
+                    serving.result()
+                if time.monotonic() > deadline:
+                    raise TimeoutError("TFTP server did not start")
+            port.open()
+            with port, log_path.open("ab", buffering=0) as log:
+                yield Console(port, log)
+        finally:
+            server.stop(now=True)
+            serving.result(timeout=5)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    add_connection_arguments(parser)
     parser.add_argument("--directory", type=pathlib.Path, default=pathlib.Path("build/artifacts"))
     parser.add_argument("--image", choices=("uImage-hbmb", "uImage-hbmb-raw"), default="uImage-hbmb")
     parser.add_argument("--log", type=pathlib.Path, default=pathlib.Path("bringup_log.txt"))
@@ -128,32 +168,10 @@ def main():
     if args.host_ip == args.board_ip:
         parser.error("--host-ip and --board-ip must be distinct")
 
-    logging.basicConfig(level=logging.WARNING)
-    server = tftpy.TftpServer(str(args.directory), upload_open=lambda *_: None, flock=False)
-    port = serial.Serial(
-        port=None, baudrate=115200, bytesize=8, parity="N", stopbits=1,
-        timeout=0.15, write_timeout=2, xonxoff=False, rtscts=False, dsrdtr=False,
-    )
-    port.port = args.serial_port
-    port.dtr = port.rts = False
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-        serving = executor.submit(server.listen, str(args.host_ip), 69, 1)
-        try:
-            deadline = time.monotonic() + 5
-            while not server.is_running.wait(0.1):
-                if serving.done():
-                    serving.result()
-                if time.monotonic() > deadline:
-                    raise TimeoutError("TFTP server did not start")
-            port.open()
-            with port, args.log.open("ab", buffering=0) as log:
-                console = Console(port, log)
-                console.note(f"RAM boot from {args.image}; {args.serial_port} 115200 8N1")
-                boot(console, args.directory, args.image, args.host_ip, args.board_ip,
-                     args.preflight_only, args.hold_seconds)
-        finally:
-            server.stop(now=True)
-            serving.result(timeout=5)
+    with ram_session(args.directory, args.log, args.serial_port, args.host_ip) as console:
+        console.note(f"RAM boot from {args.image}; {args.serial_port} 115200 8N1")
+        boot(console, args.directory, args.image, args.host_ip, args.board_ip,
+             args.preflight_only, args.hold_seconds)
 
 
 if __name__ == "__main__":

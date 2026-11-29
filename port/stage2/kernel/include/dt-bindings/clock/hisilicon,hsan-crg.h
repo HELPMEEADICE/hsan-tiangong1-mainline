@@ -1,0 +1,18 @@
+/* SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause */
+#ifndef _DT_BINDINGS_CLOCK_HISILICON_HSAN_CRG_H
+#define _DT_BINDINGS_CLOCK_HISILICON_HSAN_CRG_H
+
+#define HSAN_CLK_WDT_PCLK	0
+#define HSAN_CLK_NFC		1
+#define HSAN_CLK_SFC		2
+#define HSAN_CLK_PIE		3
+#define HSAN_CLK_GEMAC2		4
+#define HSAN_CLK_PCIE0_AUX	5
+#define HSAN_CLK_PCIE0_MST_AXI	6
+#define HSAN_CLK_PCIE0_SLV_AXI	7
+#define HSAN_CLK_PCIE0_APB	8
+#define HSAN_CLK_PCIE0_RX	9
+#define HSAN_CLK_PCIE0_PIPE	10
+#define HSAN_CLK_PCIE0		11
+
+#endif

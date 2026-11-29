@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include "hsan-tiangong1-hbmb-stage2.dts"
+
+/ {
+	memory@80000000 {
+		/* Retain Stage 1's tested range during the first SMP boot. */
+		linux,usable-memory = <0x80400000 0x0c200000>;
+	};
+};

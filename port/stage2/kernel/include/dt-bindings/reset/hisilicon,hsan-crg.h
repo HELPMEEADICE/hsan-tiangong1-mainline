@@ -1,0 +1,15 @@
+/* SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause */
+#ifndef _DT_BINDINGS_RESET_HISILICON_HSAN_CRG_H
+#define _DT_BINDINGS_RESET_HISILICON_HSAN_CRG_H
+
+#define HSAN_RST_WDT		0
+#define HSAN_RST_FMC_PHY	1
+#define HSAN_RST_FMC_SFC	2
+#define HSAN_RST_PIE		3
+#define HSAN_RST_GEMAC2_LOGIC	4
+#define HSAN_RST_GEMAC2		5
+#define HSAN_RST_PCIE0_APB	6
+#define HSAN_RST_PCIE0_PCS	7
+#define HSAN_RST_PCIE0_CTRL	8
+
+#endif

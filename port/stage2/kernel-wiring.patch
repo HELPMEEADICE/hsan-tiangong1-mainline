@@ -1,0 +1,51 @@
+diff --git a/arch/arm/mach-hisi/Kconfig b/arch/arm/mach-hisi/Kconfig
+--- a/arch/arm/mach-hisi/Kconfig
++++ b/arch/arm/mach-hisi/Kconfig
+@@ -23,6 +23,15 @@
+ 	help
+ 	  Support for Hisilicon Hi36xx SoC family
+ 
++config ARCH_HSAN
++	bool "HiSilicon HSAN family"
++	depends on ARCH_MULTI_V7
++	select ARM_GLOBAL_TIMER
++	select HAVE_ARM_SCU if SMP
++	select HAVE_ARM_TWD if SMP
++	help
++	  Support for HiSilicon HSAN Cortex-A9 SoCs.
++
+ config ARCH_HIP01
+ 	bool "Hisilicon HIP01 family"
+ 	depends on ARCH_MULTI_V7
+diff --git a/arch/arm/mach-hisi/Makefile b/arch/arm/mach-hisi/Makefile
+--- a/arch/arm/mach-hisi/Makefile
++++ b/arch/arm/mach-hisi/Makefile
+@@ -7,3 +7,7 @@
+ obj-y	+= hisilicon.o
+ obj-$(CONFIG_MCPM)		+= platmcpm.o
+ obj-$(CONFIG_SMP)		+= platsmp.o hotplug.o
++
++ifeq ($(CONFIG_SMP),y)
++obj-$(CONFIG_ARCH_HSAN)		+= platsmp-hsan.o
++endif
+diff --git a/arch/arm/boot/dts/hisilicon/Makefile b/arch/arm/boot/dts/hisilicon/Makefile
+--- a/arch/arm/boot/dts/hisilicon/Makefile
++++ b/arch/arm/boot/dts/hisilicon/Makefile
+@@ -12,3 +12,6 @@
+ dtb-$(CONFIG_ARCH_SD5203) += \
+ 	sd5203.dtb
+ dtb-$(CONFIG_ARCH_HISI) += hsan-tiangong1-hbmb.dtb
++dtb-$(CONFIG_ARCH_HSAN) += \
++	hsan-tiangong1-hbmb-stage2.dtb \
++	hsan-tiangong1-hbmb-stage2-lowmem.dtb
+diff --git a/drivers/clk/hisilicon/Makefile b/drivers/clk/hisilicon/Makefile
+--- a/drivers/clk/hisilicon/Makefile
++++ b/drivers/clk/hisilicon/Makefile
+@@ -8,6 +8,7 @@
+ obj-$(CONFIG_ARCH_HI3xxx)	+= clk-hi3620.o
+ obj-$(CONFIG_ARCH_HIP04)	+= clk-hip04.o
+ obj-$(CONFIG_ARCH_HIX5HD2)	+= clk-hix5hd2.o
++obj-$(CONFIG_ARCH_HSAN)		+= clk-hsan.o
+ obj-$(CONFIG_COMMON_CLK_HI3516CV300)	+= crg-hi3516cv300.o
+ obj-$(CONFIG_COMMON_CLK_HI3519)	+= clk-hi3519.o
+ obj-$(CONFIG_COMMON_CLK_HI3559A)	+= clk-hi3559a.o
