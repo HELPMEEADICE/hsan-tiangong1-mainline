@@ -1,0 +1,64 @@
+--- a/drivers/clk/hisilicon/clk-hsan.c
++++ b/drivers/clk/hisilicon/clk-hsan.c
+@@ -54,6 +54,7 @@
+ 	[HSAN_CLK_PCIE0_PIPE] = { "hsan-pcie0-pipe", "apb", HSAN_FASTIO_N, 0x20c, 0 },
+ 	[HSAN_CLK_PCIE0] = { "hsan-pcie0", "apb", HSAN_PERI, 0x20, 22 },
+ 	[HSAN_CLK_MDIO0] = { "hsan-mdio0", "ref50m", HSAN_ITF, 0x1020, 13 },
++	[HSAN_CLK_GEMAC3] = { "hsan-gemac3", "ref50m", HSAN_ITF, 0x1020, 8 },
+ };
+ 
+ struct hsan_reset {
+@@ -75,6 +76,10 @@
+ 	[HSAN_RST_PCIE0_CTRL] = { HSAN_FASTIO_N, 0x40c, BIT(0) },
+ 	[HSAN_RST_LSW_COMM] = { HSAN_COMM, 0x810, BIT(4), true },
+ 	[HSAN_RST_LSW_DATAPATH] = { HSAN_LSW, 0x28, GENMASK(5, 0), true },
++	[HSAN_RST_GEMAC3_LOGIC] = { HSAN_ITF, 0x101c, BIT(9), true },
++	[HSAN_RST_GEMAC3] = { HSAN_ITF, 0x101c, BIT(8), true },
++	[HSAN_RST_GPIO0] = { HSAN_PERI, 0x42c, BIT(0), true },
++	[HSAN_RST_GPIO1] = { HSAN_PERI, 0x42c, BIT(1), true },
+ };
+ 
+ static void hsan_set_bit(struct hsan_crg *crg, void __iomem *reg, u32 mask,
+--- a/include/dt-bindings/clock/hisilicon,hsan-crg.h
++++ b/include/dt-bindings/clock/hisilicon,hsan-crg.h
+@@ -16,5 +16,6 @@
+ #define HSAN_CLK_PCIE0		11
+ 
+ #define HSAN_CLK_MDIO0		12
++#define HSAN_CLK_GEMAC3		13
+ 
+ #endif
+--- a/include/dt-bindings/reset/hisilicon,hsan-crg.h
++++ b/include/dt-bindings/reset/hisilicon,hsan-crg.h
+@@ -14,5 +14,9 @@
+ 
+ #define HSAN_RST_LSW_COMM	9
+ #define HSAN_RST_LSW_DATAPATH	10
++#define HSAN_RST_GEMAC3_LOGIC	11
++#define HSAN_RST_GEMAC3		12
++#define HSAN_RST_GPIO0		13
++#define HSAN_RST_GPIO1		14
+ 
+ #endif
+--- a/arch/arm/boot/dts/hisilicon/Makefile
++++ b/arch/arm/boot/dts/hisilicon/Makefile
+@@ -16,4 +16,5 @@
+ 	hsan-tiangong1-hbmb-stage2.dtb \
+ 	hsan-tiangong1-hbmb-stage2-lowmem.dtb \
+ 	hsan-tiangong1-hbmb-stage3.dtb \
+-	hsan-tiangong1-hbmb-stage4.dtb
++	hsan-tiangong1-hbmb-stage4.dtb \
++	hsan-tiangong1-hbmb-stage5.dtb
+--- a/drivers/net/ethernet/hisilicon/Kconfig
++++ b/drivers/net/ethernet/hisilicon/Kconfig
+@@ -24,8 +24,8 @@
+ 	depends on ARCH_HSAN && OF && HAS_DMA
+ 	select PHYLIB
+ 	help
+-	  Enable GEMAC2 through the bootloader-initialized HBMB switch
+-	  datapath and the PIE v300 channel zero DMA rings.
++	  Enable the HBMB GEMAC2/GEMAC3 ports using shared PIE v300
++	  channel zero DMA rings and the HBMB switch CPU datapath.
+ 
+ config HIX5HD2_GMAC
+ 	tristate "Hisilicon HIX5HD2 Family Network Device Support"

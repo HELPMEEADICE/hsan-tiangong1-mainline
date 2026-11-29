@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include "hsan-tiangong1-hbmb-stage4.dts"
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+
+/ {
+	aliases {
+		/* U-Boot uses its LAN2 ethaddr for the shared controller node. */
+		ethernet0 = &pie;
+	};
+
+	pie: ethernet@12080000 {
+		reg = <0x12080000 0x10000>, <0x14400000 0x10000>,
+		      <0x14600000 0x1000>, <0x15200000 0x1000>,
+		      <0x15000000 0x1000>, <0x15100000 0x1000>,
+		      <0x16100000 0x51000>, <0x16400000 0x43000>,
+		      <0x15280000 0x1000>, <0x14480000 0x10000>;
+		reg-names = "pie", "gemac", "mdio", "eqm", "datapath",
+			    "fam", "ifc", "opp", "eps", "gemac3";
+		clocks = <&crg HSAN_CLK_PIE>, <&crg HSAN_CLK_GEMAC2>,
+			 <&crg HSAN_CLK_MDIO0>, <&crg HSAN_CLK_GEMAC3>;
+		clock-names = "pie", "gemac", "mdio", "gemac3";
+		resets = <&crg HSAN_RST_LSW_COMM>, <&crg HSAN_RST_LSW_DATAPATH>,
+			 <&crg HSAN_RST_PIE>, <&crg HSAN_RST_GEMAC3_LOGIC>,
+			 <&crg HSAN_RST_GEMAC3>;
+		reset-names = "switch-comm", "switch-datapath", "pie",
+			      "gemac3-logic", "gemac3";
+		hisilicon,lan1-phy-handle = <&hbmb_phy4>;
+
+		mdio {
+			hbmb_phy4: ethernet-phy@4 {
+				compatible = "ethernet-phy-ieee802.3-c22";
+				reg = <4>;
+			};
+		};
+	};
+
+	gpio@10109000 {
+		compatible = "snps,dw-apb-gpio";
+		reg = <0x10109000 0x1000>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		resets = <&crg HSAN_RST_GPIO0>;
+
+		gpio0: gpio-port@0 {
+			compatible = "snps,dw-apb-gpio-port";
+			reg = <0>;
+			ngpios = <32>;
+			gpio-controller;
+			#gpio-cells = <2>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			#address-cells = <0>;
+			interrupts = <0 13 4>;
+		};
+	};
+
+	gpio@1010a000 {
+		compatible = "snps,dw-apb-gpio";
+		reg = <0x1010a000 0x1000>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		resets = <&crg HSAN_RST_GPIO1>;
+
+		gpio1: gpio-port@0 {
+			compatible = "snps,dw-apb-gpio-port";
+			reg = <0>;
+			ngpios = <32>;
+			gpio-controller;
+			#gpio-cells = <2>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			#address-cells = <0>;
+			interrupts = <0 14 4>;
+		};
+	};
+
+	hgpio_mux0: pinctrl@11815000 {
+		compatible = "pinctrl-single";
+		reg = <0x11815000 0x34>;
+		#pinctrl-cells = <1>;
+		pinctrl-single,register-width = <32>;
+		pinctrl-single,function-mask = <0x7>;
+
+		reset_key_pins: reset-key-pins {
+			pinctrl-single,pins = <0x30 1>;
+		};
+	};
+
+	hgpio_mux1: pinctrl@11915000 {
+		compatible = "pinctrl-single";
+		reg = <0x11915000 0x3c>;
+		#pinctrl-cells = <1>;
+		pinctrl-single,register-width = <32>;
+		pinctrl-single,function-mask = <0x7>;
+
+		led_pins: led-pins {
+			pinctrl-single,pins = <0x20 1>, <0x2c 1>, <0x30 1>, <0x34 1>;
+		};
+
+		side_key_pins: side-key-pins {
+			pinctrl-single,pins = <0x28 1>, <0x38 1>;
+		};
+	};
+
+	leds {
+		compatible = "gpio-leds";
+		pinctrl-names = "default";
+		pinctrl-0 = <&led_pins>;
+
+		led-power {
+			label = "hbmb:power";
+			gpios = <&gpio0 20 GPIO_ACTIVE_LOW>;
+			default-state = "on";
+		};
+
+		led-pon {
+			label = "hbmb:pon";
+			gpios = <&gpio0 23 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-los {
+			label = "hbmb:los";
+			gpios = <&gpio0 24 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-wlan {
+			label = "hbmb:wlan";
+			gpios = <&gpio0 25 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+	};
+
+	gpio-keys {
+		compatible = "gpio-keys";
+		pinctrl-names = "default";
+		pinctrl-0 = <&reset_key_pins &side_key_pins>;
+
+		key-reset {
+			label = "Reset";
+			linux,code = <KEY_RESTART>;
+			gpios = <&gpio0 12 GPIO_ACTIVE_LOW>;
+			debounce-interval = <30>;
+		};
+
+		key-wps {
+			label = "WPS";
+			linux,code = <KEY_WPS_BUTTON>;
+			gpios = <&gpio0 22 GPIO_ACTIVE_LOW>;
+			debounce-interval = <30>;
+		};
+
+		key-wlan {
+			label = "WLAN";
+			linux,code = <KEY_WLAN>;
+			gpios = <&gpio0 26 GPIO_ACTIVE_LOW>;
+			debounce-interval = <30>;
+		};
+	};
+};
