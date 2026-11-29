@@ -1,0 +1,6 @@
+--- a/src/drivers/driver_nl80211_capa.c
++++ b/src/drivers/driver_nl80211_capa.c
+@@ -1636 +1636,2 @@ static int wpa_driver_nl80211_get_info(struct wpa_driver_nl80211_data *drv,
+-	else if (!info->connect_supported) {
++	else if (!info->connect_supported &&
++		 !(drv->hostapd && (drv->capa.flags & WPA_DRIVER_FLAGS_AP))) {

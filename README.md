@@ -4,6 +4,9 @@
 
 Mainline Linux bring-up for the HSAN Tiangong1 HBMB board (ID 600). Stage 3 adds read-only FMC SPI-NAND with hardware ECC and verifies all 11 factory partitions against the U-Boot backup. Stage 5 validates both gigabit ports, four panel LEDs, and both side buttons.
 
+Stage 6 在 HBMB 600 实机验证了 2.4 GHz 开放式和 WPA2-PSK/CCMP AP。两种模式均通过 AX211 关联、Windows 发起的 50 包 ping 和 10 MiB 无线 TCP SHA-256 校验。完整验收仍有反向 ICMP 和板级复测项。
+
+- [Stage 6 无线 AP、构建与实机验收](docs/stage6-wifi.md)
 - [Stage 5 双千兆、GPIO 与无线摸底](docs/stage5.md)
 - [Stage 4 GEMAC2 千兆以太网与 PIE DMA](docs/stage4.md)
 - [Stage 3 只读 SPI-NAND、ECC 与全盘校验](docs/stage3.md)
@@ -29,6 +32,8 @@ bash port/stage5/build.sh
 第三个脚本在 `build/stage3/` 构建独立的内核源码副本，并将 Stage 3 镜像、DTB 和 SHA-256 清单存入 `build/stage3/artifacts/`。编译实机校验工具需要用户态工具链的 `<mtd/mtd-user.h>` 提供 `MEMREAD` 接口。
 
 Stage 4 和 Stage 5 分别在 `build/stage4/artifacts/` 和 `build/stage5/artifacts/` 生成镜像、DTB 和 SHA-256 清单。
+
+Stage 6 复用 Stage 5 构建结果，再组装独立的无线 RAM initramfs。原厂文件从本机备份提取，工具依赖和生成步骤见 [Stage 6 构建说明](docs/stage6-wifi.md#构建)。
 
 ## RAM 启动
 

@@ -3,6 +3,7 @@
 /build/
 /src/
 /tftp/
+/port/stage6_wifi/firmware/
 /.venv/
 __pycache__/
 *.py[cod]
