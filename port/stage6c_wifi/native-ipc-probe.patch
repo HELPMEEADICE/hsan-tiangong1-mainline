@@ -1,0 +1,13 @@
+--- boot.c
++++ boot.c
+@@ -2369,8 +2369,8 @@
+ {
+ 	struct tg1_native_tx *tx = &wifi->native_tx;
+ 	unsigned int peer = id - TG1_FIRST_STATION;
+-	u8 frame[TG1_HCC_HEADER + 264] = { [1] = 1, [3] = TG1_AP_VAP,
+-					  [6] = TG1_HCC_STA_SCHED };
++	u8 frame[TG1_HCC_HEADER + 264] = { [1] = 1, [6] = TG1_HCC_STA_SCHED,
++					  [16] = 0x20 };
+ 	u8 depth[4] = { [2] = TG1_MSDU_ORDER };
+ 	int err;
+ 

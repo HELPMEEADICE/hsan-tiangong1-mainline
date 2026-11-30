@@ -1,0 +1,60 @@
+--- boot.c
++++ boot.c
+@@ -154,11 +154,13 @@
+ #define TG1_BA_READ		0x84
+ #define TG1_BA_WRITE		0x500
+ #define TG1_BA_SLOTS		256
+-#define TG1_MSDU_ORDER		11
++#define TG1_MSDU_ORDER		12
+ #define TG1_MSDU_SLOTS		BIT(TG1_MSDU_ORDER)
+ #define TG1_MSDU_HEADROOM	20
+ #define TG1_MSDU_FROM_DS	BIT(21)
+ #define TG1_MSDU_LINK0		BIT(28)
++#define TG1_MSDU_AMSDU_LIMIT	(15U << 20)
++#define TG1_MSDU_STOCK_META	(TG1_MSDU_LINK0 | TG1_MSDU_AMSDU_LIMIT | (TG1_MSDU_ORDER << 16))
+ #define TG1_MSDU_ASYNC		1
+ #define TG1_TX_NOTIFY_OFFSET	36
+ 
+@@ -1153,7 +1155,7 @@
+ static int tg1_native_schedule(struct tg1_wifi *wifi, bool enable)
+ {
+ 	u8 message[TG1_HCC_HEADER + 4] = { [1] = 1, [3] = TG1_AP_VAP,
+-		[4] = sizeof(message), [6] = 41, [12] = enable, [13] = 1 };
++		[4] = sizeof(message), [6] = 41, [12] = enable, [13] = 10 };
+ 
+ 	return tg1_send_sync(wifi, message, sizeof(message));
+ }
+@@ -1254,7 +1256,7 @@
+ 		writel(0, ring->cell + 16);
+ 		writel(0, ring->cell + 20);
+ 		writel(0, ring->cell + 24);
+-		writel(TG1_MSDU_LINK0 | (TG1_MSDU_ORDER << 16), ring->cell + 8);
++		writel(TG1_MSDU_STOCK_META, ring->cell + 8);
+ 		tx->peers[peer] = ring;
+ 	}
+ 
+@@ -1282,13 +1284,13 @@
+ 	wifi->native_pending++;
+ 	spin_unlock_bh(&wifi->data_tx_queue.lock);
+ 	WRITE_ONCE(ring->entries[index + TG1_MSDU_SLOTS], cpu_to_le32(lower_32_bits(address)));
+-	WRITE_ONCE(ring->entries[index], cpu_to_le32(TG1_MSDU_FROM_DS | skb->len));
++	WRITE_ONCE(ring->entries[index], cpu_to_le32(BIT(28) | TG1_MSDU_FROM_DS | skb->len));
+ 	ring->producer = tg1_ring_advance(ring->producer, TG1_MSDU_SLOTS);
+ 	ring->pending++;
+ 	ring->bytes += skb->len;
+ 	tx->submitted++;
+ 	dma_wmb();
+-	writel(TG1_MSDU_LINK0 | (TG1_MSDU_ORDER << 16) | ring->producer, ring->cell + 8);
++	writel(TG1_MSDU_STOCK_META | ring->producer, ring->cell + 8);
+ 	if (tx->submitted == 1) {
+ 		u32 bus_cell = TG1_DDR_BUS + wifi->tx_table_addr - TG1_DDR_WCPU +
+ 			       user * TG1_TX_TID_COUNT * TG1_TX_TABLE_CELL_SIZE;
+@@ -1303,7 +1305,7 @@
+ 			 bus_cell, words[0], words[1], words[2], words[3], words[4], words[5],
+ 			 words[6], words[7], lower_32_bits(ring->dma),
+ 			 lower_32_bits(ring->dma + TG1_MSDU_SLOTS * sizeof(__le32)),
+-			 (u32)(TG1_MSDU_LINK0 | (TG1_MSDU_ORDER << 16) | ring->producer),
++			 (u32)(TG1_MSDU_STOCK_META | ring->producer),
+ 			 index, le32_to_cpu(ring->entries[index]),
+ 			 le32_to_cpu(ring->entries[index + TG1_MSDU_SLOTS]));
+ 	}

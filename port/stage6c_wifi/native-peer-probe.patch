@@ -1,0 +1,126 @@
+--- boot.c
++++ boot.c
+@@ -112,8 +112,8 @@
+ #define TG1_BSS_TRAILER		20
+ #define TG1_SCAN_CHANNELS	43
+ #define TG1_MAX_STATIONS	32
+-#define TG1_FIRST_STATION	32
+-#define TG1_FIRST_LINK_STATION	160
++#define TG1_FIRST_STATION	0
++#define TG1_FIRST_LINK_STATION	128
+ #define TG1_EQUIPMENT_LEN	272
+ #define TG1_BEACON_RSN_LEN	64
+ #define TG1_BEACON_MAX_LEN	856
+@@ -154,11 +154,13 @@
+ #define TG1_BA_READ		0x84
+ #define TG1_BA_WRITE		0x500
+ #define TG1_BA_SLOTS		256
+-#define TG1_MSDU_ORDER		11
++#define TG1_MSDU_ORDER		12
+ #define TG1_MSDU_SLOTS		BIT(TG1_MSDU_ORDER)
+ #define TG1_MSDU_HEADROOM	20
+ #define TG1_MSDU_FROM_DS	BIT(21)
+ #define TG1_MSDU_LINK0		BIT(28)
++#define TG1_MSDU_AMSDU_LIMIT	(15U << 20)
++#define TG1_MSDU_META		(TG1_MSDU_LINK0 | TG1_MSDU_AMSDU_LIMIT | (TG1_MSDU_ORDER << 16))
+ #define TG1_MSDU_ASYNC		1
+ #define TG1_TX_NOTIFY_OFFSET	36
+ 
+@@ -1047,7 +1049,7 @@
+ 		goto invalid;
+ 	if (user >= TG1_FIRST_LINK_STATION && user < TG1_FIRST_LINK_STATION + TG1_MAX_STATIONS)
+ 		user -= TG1_FIRST_LINK_STATION - TG1_FIRST_STATION;
+-	if (user < TG1_FIRST_STATION || user >= TG1_FIRST_STATION + TG1_MAX_STATIONS)
++	if (user - TG1_FIRST_STATION >= TG1_MAX_STATIONS)
+ 		goto invalid;
+ 	ring = tx->peers[user - TG1_FIRST_STATION];
+ 	if (!ring)
+@@ -1153,7 +1155,7 @@
+ static int tg1_native_schedule(struct tg1_wifi *wifi, bool enable)
+ {
+ 	u8 message[TG1_HCC_HEADER + 4] = { [1] = 1, [3] = TG1_AP_VAP,
+-		[4] = sizeof(message), [6] = 41, [12] = enable, [13] = 1 };
++		[4] = sizeof(message), [6] = 41, [12] = enable, [13] = 10 };
+ 
+ 	return tg1_send_sync(wifi, message, sizeof(message));
+ }
+@@ -1254,7 +1256,7 @@
+ 		writel(0, ring->cell + 16);
+ 		writel(0, ring->cell + 20);
+ 		writel(0, ring->cell + 24);
+-		writel(TG1_MSDU_LINK0 | (TG1_MSDU_ORDER << 16), ring->cell + 8);
++		writel(TG1_MSDU_META, ring->cell + 8);
+ 		tx->peers[peer] = ring;
+ 	}
+ 
+@@ -1288,7 +1290,7 @@
+ 	ring->bytes += skb->len;
+ 	tx->submitted++;
+ 	dma_wmb();
+-	writel(TG1_MSDU_LINK0 | (TG1_MSDU_ORDER << 16) | ring->producer, ring->cell + 8);
++	writel(TG1_MSDU_META | ring->producer, ring->cell + 8);
+ 	if (tx->submitted == 1) {
+ 		u32 bus_cell = TG1_DDR_BUS + wifi->tx_table_addr - TG1_DDR_WCPU +
+ 			       user * TG1_TX_TID_COUNT * TG1_TX_TABLE_CELL_SIZE;
+@@ -1303,7 +1305,7 @@
+ 			 bus_cell, words[0], words[1], words[2], words[3], words[4], words[5],
+ 			 words[6], words[7], lower_32_bits(ring->dma),
+ 			 lower_32_bits(ring->dma + TG1_MSDU_SLOTS * sizeof(__le32)),
+-			 (u32)(TG1_MSDU_LINK0 | (TG1_MSDU_ORDER << 16) | ring->producer),
++			 (u32)(TG1_MSDU_META | ring->producer),
+ 			 index, le32_to_cpu(ring->entries[index]),
+ 			 le32_to_cpu(ring->entries[index + TG1_MSDU_SLOTS]));
+ 	}
+@@ -1327,6 +1329,7 @@
+ 	struct tg1_native_tx *tx = &wifi->native_tx;
+ 	u32 notify = BIT(0) | BIT(15) | (TG1_AP_VAP << 22);
+ 	unsigned int i, pending_user = 0;
++	bool found = false;
+ 
+ 	if (tx->paused)
+ 		return;
+@@ -1334,11 +1337,12 @@
+ 	for (i = 0; i < TG1_MAX_STATIONS; i++) {
+ 		if (!tx->peers[i] || !tx->peers[i]->pending)
+ 			continue;
+-		if (pending_user) {
++		if (found) {
+ 			pending_user = 0;
+ 			break;
+ 		}
+ 		pending_user = TG1_FIRST_STATION + i;
++		found = true;
+ 	}
+ 	/* Supply a TID 0 user hint when only a single peer has queued frames. */
+ 	writel(notify | (pending_user << 5), tx->notify);
+@@ -2106,7 +2110,7 @@
+ 	for (i = 0; i < TG1_MAX_STATIONS; i++) {
+ 		struct tg1_station *sta = &wifi->stations[i];
+ 
+-		if (sta->id && ether_addr_equal(sta->address, mac))
++		if (is_valid_ether_addr(sta->address) && ether_addr_equal(sta->address, mac))
+ 			return sta;
+ 	}
+ 	return NULL;
+@@ -2416,8 +2420,11 @@
+ 		return -EINVAL;
+ 	if (params->vlan && params->vlan != netdev)
+ 		return -EOPNOTSUPP;
++	/* Single-peer diagnostic while peer 1 remains the group address. */
++	if (params->aid != 1)
++		return -ENOSPC;
+ 	sta = &wifi->stations[params->aid - 1];
+-	if (sta->id || tg1_find_sta(wifi, mac))
++	if (!is_zero_ether_addr(sta->address) || tg1_find_sta(wifi, mac))
+ 		return -EEXIST;
+ 	id = TG1_FIRST_STATION + params->aid - 1;
+ 	put_unaligned_le16(sizeof(frame), frame + 4);
+@@ -2475,7 +2482,7 @@
+ 	for (i = 0; i < TG1_MAX_STATIONS; i++) {
+ 		struct tg1_station *sta = &wifi->stations[i];
+ 
+-		if (!sta->id || (params->mac && !ether_addr_equal(sta->address, params->mac)))
++		if (is_zero_ether_addr(sta->address) || (params->mac && !ether_addr_equal(sta->address, params->mac)))
+ 			continue;
+ 		err = tg1_del_sta_fw(wifi, sta->id, sta->address);
+ 		if (err)

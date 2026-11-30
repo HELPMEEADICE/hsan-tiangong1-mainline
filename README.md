@@ -8,6 +8,9 @@ Stage 6 在 HBMB 600 实机验证了 2.4 GHz、20 MHz 的 802.11ax AP。开放�
 
 Stage 6b 默认支持原版 hostapd 2.12。AX211 通过 2.4 GHz HE20 和 5 GHz HE20/40/80 的 WPA2-PSK/CCMP 验证。2.4 GHz HE20 与 5 GHz HE80 均完成双向各 50 MiB TCP SHA-256 校验，TX 超时增量为零。原生 TX MSDU 取包仍待定位，默认数据路径使用 HCC 完成事件驱动。
 
+Stage 6c 从 RAM 启动原厂 Linux 5.10，在真实下行流量中记录了 MAC TX 消费指针推进，并与主线 6.18.65 的原生 TX 故障现场对照。主线取包条件仍待确认，当前默认数据路径继续使用 Stage 6b 的 HCC 完成事件。
+
+- [Stage 6c 原厂与主线 TX 实机对照](docs/stage6c-wifi.md)
 - [Stage 6b 无线 AP、STA 和原生 TX 诊断](docs/stage6b-wifi.md)
 - [Stage 6 无线 AP、构建与实机验收](docs/stage6-wifi.md)
 - [Stage 5 双千兆、GPIO 与无线摸底](docs/stage5.md)
