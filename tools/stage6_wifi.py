@@ -105,6 +105,9 @@ def guarded_bringup(console, args, boot):
     shell(console, f"test -w {BRINGUP}")
     watchdog_open(console)
     shell(console, f't=$(cat {WATCHDOG}/timeout); test "$t" -ge 30 && test "$t" -le 60')
+    if args.physical_regression:
+        stage5.start_keys(console)
+        console.note("Physical key capture is active. Tap and release S2 and S1 once each.")
     started = guarded_command(console, "start")
     if started is None:
         return False
@@ -144,6 +147,8 @@ def guarded_bringup(console, args, boot):
 def test_ap(console, args):
     settings = ("interface=wlan0", "driver=nl80211", f"ssid={SSID}",
                 "hw_mode=g", f"channel={args.channel}", "auth_algs=1", "ctrl_interface=/tmp/hostapd")
+    if args.he:
+        settings += ("ieee80211n=1", "ieee80211ax=1", "require_he=1", "wmm_enabled=1")
     if args.ofdm:
         settings += ("beacon_rate=60",)
     if args.ofdm_only:
@@ -201,6 +206,8 @@ def test_ap(console, args):
         if network:
             console.note("Windows WLAN scan independently detected the AP")
             console.record(network)
+            if args.he:
+                request_windows_scan(console, bssid.decode())
             associated = associate_windows(console, bssid, args, password=password)
             break
         time.sleep(2)
@@ -269,7 +276,11 @@ def associate_windows(console, bssid, args, directed=False, password=None):
                 shell(console, f"printf . >&9; echo init-tx-schedule > {BRINGUP}")
             if authorized and args.dump_tx:
                 shell(console, f"printf . >&9; echo dump-tx > {BRINGUP}")
-            return authorized and (not args.test_data or test_wireless_data(console, status.stdout, args))
+            data_ok = authorized and (not args.test_data or test_wireless_data(console, status.stdout, args))
+            he_associated = re.search(rb"(?mi)^\s*Radio type\s*:\s*802\.11ax\s*$", status.stdout)
+            if args.he and authorized and not he_associated:
+                console.note("Windows did not report an 802.11ax association")
+            return data_ok and (not args.he or bool(he_associated))
         finally:
             subprocess.run(("netsh", "wlan", "delete", "profile", f"name={profile}"),
                            capture_output=True, timeout=8)
@@ -363,10 +374,10 @@ def capture_windows_icmp(console, adapter):
 
 def test_wireless_traffic(console, args, adapter):
     console.note("Testing IPv4 data over the AX211 WLAN adapter")
-    count = 50 if args.qualify else 4
+    count = 50 if args.qualify or args.ping_50 else 4
     board_ping_marker = "/tmp/wlan-ping.done"
     board_ping = b""
-    if args.qualify:
+    if count == 50:
         shell(console, f"printf . >&9; ip route get {CLIENT_ADDRESS} || ip route show; ip neigh show dev wlan0")
         if args.probe_reverse:
             capture_windows_icmp(console, adapter)
@@ -383,7 +394,7 @@ def test_wireless_traffic(console, args, adapter):
     shell(console, "printf . >&9; cat /tmp/wlan-dhcp.log; cat /proc/net/dev; ip neigh show dev wlan0; "
                    "iw dev wlan0 station dump")
     client_ping = result.stdout.upper().count(b"TTL=") == count
-    if not args.qualify:
+    if count != 50:
         return client_ping
     if not board_ping:
         board_ping = wait_for_board_job(console, board_ping_marker, 12)
@@ -392,6 +403,8 @@ def test_wireless_traffic(console, args, adapter):
     board_ping_ok = re.search(rb"50 packets transmitted, 50 (?:packets )?received, 0% packet loss",
                               board_ping) is not None
     bidirectional = client_ping and board_ping_ok
+    if not args.qualify:
+        return bidirectional
     if not board_ping_ok:
         bidirectional = test_wireless_ipv6_ping(console, adapter)
     tcp_ok = test_wireless_tcp(console, args.tcp_interval_ms) if client_ping else False
@@ -483,6 +496,13 @@ def wait_for_board_job(console, marker, timeout):
     return b""
 
 
+def gigabit_link(console, iface):
+    port = f"/sys/class/net/{iface}"
+    link = shell(console, f"cat {port}/carrier; "
+                          f"cat {port}/speed {port}/duplex 2>/dev/null || true")
+    return re.search(rb"(?m)^1\r?\n1000\r?\nfull\r?$", link) is not None
+
+
 def test_stage5_regression(console, boot, phy_probe, args):
     host_ip, board_ip = str(args.host_ip), str(args.board_ip)
     shell(console, "printf . >&9")
@@ -511,10 +531,7 @@ def test_stage5_regression(console, boot, phy_probe, args):
         raise RuntimeError("Both original Stage 5 PHYs were not probed")
     active = []
     for iface in ("eth0", "eth1"):
-        port = f"/sys/class/net/{iface}"
-        link = shell(console, f"cat {port}/carrier; "
-                              f"cat {port}/speed {port}/duplex 2>/dev/null || true")
-        if re.search(rb"(?m)^1\r?\n1000\r?\nfull\r?$", link):
+        if gigabit_link(console, iface):
             active.append(iface)
         stage5.read_stats(console, iface)
     if not active:
@@ -522,6 +539,7 @@ def test_stage5_regression(console, boot, phy_probe, args):
     shell(console, ": >/tmp/wired-test-active; "
                    "(while test -e /tmp/wired-test-active; do printf . >&9; sleep 5; done) "
                    "</dev/null >/dev/null 2>&1 & true")
+    tested = []
     try:
         for iface in active:
             if len(active) == 1:
@@ -536,10 +554,47 @@ def test_stage5_regression(console, boot, phy_probe, args):
                 stage5.test_tcp(console, host_ip, board_ip)
                 after = stage5.snapshot(console, iface, "after TCP")
                 stage5.check_deltas(console, iface, before, after)
+            tested.append(iface)
+        if args.physical_regression and len(tested) == 1:
+            first = tested[0]
+            other = "eth0" if first == "eth1" else "eth1"
+            console.note(f"Move the LAN cable from {first} to {other}. Waiting up to 300 seconds.")
+            shell(console, f"ip link set {other} up")
+            deadline = time.monotonic() + 300
+            while time.monotonic() < deadline:
+                if gigabit_link(console, other) and not gigabit_link(console, first):
+                    stage5.test_lan(console, other, host_ip, board_ip)
+                    tested.append(other)
+                    break
+                time.sleep(2)
     finally:
         shell(console, "rm -f /tmp/wired-test-active; printf . >&9")
-    console.note("Wired traffic revalidated on " + ", ".join(active))
+    console.note("Wired traffic revalidated on " + ", ".join(tested))
+    missing = []
+    if args.physical_regression:
+        events = stage5.read_keys(console)
+        for code in (529, 408):
+            if [value for key, value in events if key == code][:2] != [1, 0]:
+                missing.append(f"EV_KEY {code} press/release")
+        if len(tested) != 2:
+            missing.append("wired traffic on " + ("eth0" if tested == ["eth1"] else "eth1"))
     stage5.check_dmesg(console)
+    if missing:
+        raise RuntimeError("Physical regression still needs " + ", ".join(missing))
+
+
+def he_information_elements(blob):
+    found = set()
+    offset = 0
+    while offset + 2 <= len(blob):
+        element, size = blob[offset:offset + 2]
+        offset += 2
+        if offset + size > len(blob):
+            break
+        if element == 255 and size:
+            found.add(blob[offset])
+        offset += size
+    return 35 in found, 36 in found
 
 
 def request_windows_scan(console, bssid=None):
@@ -589,12 +644,19 @@ def request_windows_scan(console, bssid=None):
                 if 8 + count * entry_size > size:
                     continue
                 for i in range(count):
-                    entry = WlanBssEntry.from_address(results.value + 8 + i * entry_size)
+                    entry_offset = 8 + i * entry_size
+                    entry = WlanBssEntry.from_address(results.value + entry_offset)
                     name = bytes(entry.ssid.name[:min(entry.ssid.length, 32)])
                     address = bytes(entry.bssid).hex(":")
                     if address == bssid or name == SSID.encode():
                         console.note(f"Windows BSS {address} {name!r} at {entry.frequency} kHz, "
                                      f"RSSI {entry.rssi} dBm, capability {entry.capabilities:#x}")
+                        ie_start = entry_offset + entry.ie_offset
+                        if entry.ie_offset >= entry_size and ie_start + entry.ie_size <= size:
+                            blob = ctypes.string_at(results.value + ie_start, entry.ie_size)
+                            capability, operation = he_information_elements(blob)
+                            console.note(f"AX211 air capture HE capability={int(capability)} "
+                                         f"operation={int(operation)}")
                         seen |= address == bssid and name == SSID.encode()
                 if not seen:
                     console.note(f"Windows raw BSS list contains {count} entries without the AP")
@@ -612,6 +674,7 @@ def main():
     parser.add_argument("--log", type=Path, default=Path("stage6-wifi.log"))
     parser.add_argument("--backup", type=Path, default=Path("backup"),
                         help="Directory with the board's SHA256SUMS.txt for --regression")
+    parser.add_argument("--he", action="store_true", help="enable and require 802.11ax HE on the test AP")
     parser.add_argument("--skip-scan", action="store_true", help="start AP without a preceding station scan")
     parser.add_argument("--try-join", action="store_true", help="send a directed Windows probe if the AP is absent from the scan")
     parser.add_argument("--test-beacon", action="store_true", help="also submit captured beacons through the firmware management queue")
@@ -621,9 +684,11 @@ def main():
     parser.add_argument("--init-tx-schedule", action="store_true", help="register the firmware TXQ table for testing")
     parser.add_argument("--probe-reverse", action="store_true", help="test a TCP connection initiated by the board")
     parser.add_argument("--test-data", action="store_true", help="test IPv4 traffic after client authorization")
+    parser.add_argument("--ping-50", action="store_true", help="test 50 IPv4 pings each way without a TCP transfer")
     parser.add_argument("--qualify", action="store_true", help="test 50 pings each way and a 10 MiB TCP transfer")
     parser.add_argument("--tcp-interval-ms", type=int, choices=range(1, 51), default=5, metavar="1-50")
     parser.add_argument("--regression", action="store_true", help="rerun Stage 5 checks after the AP test")
+    parser.add_argument("--physical-regression", action="store_true", help="capture S1/S2 presses and verify both wired LAN ports")
     parser.add_argument("--security", choices=("open", "wpa2"), default="open")
     parser.add_argument("--channel", type=int, choices=range(1, 12), default=6)
     args = parser.parse_args()
@@ -631,8 +696,10 @@ def main():
         parser.error("--host-ip and --board-ip must be distinct")
     if not hasattr(ctypes, "WinDLL"):
         parser.error("The WLAN bench requires Windows")
-    if args.qualify:
+    if args.qualify or args.ping_50:
         args.test_data = True
+    if args.physical_regression:
+        args.regression = True
     if not {IMAGE, DTB, INITRD}.issubset(verify_manifest(args.directory, "SHA256SUMS")):
         parser.error("Artifact manifest must include the Stage 6 kernel, DTB and initramfs")
     if args.regression:

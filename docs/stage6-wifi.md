@@ -1,17 +1,17 @@
 # HBMB Stage 6 无线 AP
 
-2026-11-30，HSAN Tiangong1 HBMB 板号 600，Linux 6.18.65。Windows Intel AX211 实机发现并关联 `Tiangong1-Mainline-AP`。测试使用信道 6、2437 MHz、20 MHz legacy AP 与 6 Mbps Beacon。板端通过 `cfg80211` 暴露 `wlan0`，由 `hostapd` 2.12 经标准 `nl80211` 管理。驱动收到原厂 WCPU Ready、心跳、校准回包和 WID 709 版本 `HiSmartHub_1.2.9`，也通过 `iw dev wlan0 scan` 扫到了周边网络。[内核驱动](../port/stage6_wifi/kernel/drivers/net/wireless/hisilicon/hsan-wifi/boot.c) · [台架工具](../tools/stage6_wifi.py)
+2026-11-30，HSAN Tiangong1 HBMB 板号 600，Linux 6.18.65。Windows Intel AX211 从空口收到 `Tiangong1-Mainline-AP` 的 HE Capability 和 HE Operation，并以 802.11ax 关联。测试使用信道 6、2437 MHz、20 MHz 与 6 Mbps Beacon。板端通过 `cfg80211` 暴露 `wlan0`，由 `hostapd` 2.12 经标准 `nl80211` 管理。驱动收到原厂 WCPU Ready、心跳、校准回包和 WID 709 版本 `HiSmartHub_1.2.9`，也通过 `iw dev wlan0 scan` 扫到了周边网络。 [内核驱动](../port/stage6_wifi/kernel/drivers/net/wireless/hisilicon/hsan-wifi/boot.c) · [台架工具](../tools/stage6_wifi.py)
 
 ## 实机结果
 
 | AP 模式 | 发现与关联 | Windows → 板端 IPv4 ping | 板端 → Windows IPv4 ping | 板端 → Windows 10 MiB TCP |
 | --- | --- | ---: | ---: | --- |
-| 开放式 | 通过 | 50/50 | 0/50 | 通过，248.70 秒 |
-| WPA2-PSK/CCMP | 通过，完成 EAPOL 四次握手 | 50/50 | 0/50 | 通过，247.76 秒 |
+| 开放式 HE | 802.11ax，DHCP 通过 | 50/50 | 50/50 | 通过，259.03 秒 |
+| WPA2-PSK/CCMP HE | 802.11ax，EAPOL 四次握手和 DHCP 通过 | 50/50 | 50/50 | 通过，250.22 秒 |
 
-开放式与 WPA2 的 10 MiB 测试均由两端独立计算 SHA-256，摘要分别为 `34b689863bb71dd9f2ef31f6a221c4ba40f8d3a7df6cafca74a4d23b2876c78d` 和 `3914213727d059692c5045b0fd978a189f09499074c130ee19f0162acdd20769`。独立的板端主动 TCP 测试验证了双向应用载荷。隔离执行反向 50 包时，AX211 单播计数从 13 增至 65，Windows 的 IPv4 Echo Request 与 Echo Reply 计数均保持 159。具体丢弃组件尚未确认，Stage 6 尚未通过完整验收。
+开放式与 WPA2 的 10 MiB 测试均由两端独立计算 SHA-256，摘要分别为 `48593287aa664dcddb75683e6dfeecac8bd326510494441eb4e460093e28d172` 和 `b8bb6508fb7fc8d607860e2c1ccc6d43f4cdf95e013a01224065bcba1b14ecf6`。独立的板端主动 TCP 测试也通过双向应用载荷核验。宿主机防护开启时，反向 50 包首轮收到 0 个回复，AX211 单播接收计数由 13 增至 65，Windows IP 层 Echo Request 计数维持 0。临时暂停宿主机防护后，同一镜像的开放式和 WPA2 双向各 50 包均为零丢包。防护随后恢复。
 
-实测复验双核 SMP、445936 KiB Linux 内存、7 处保留区、11 个 NAND 只读分区、四路 LED、按键枚举及两颗 PHY。接线的 LAN2/`eth1` 通过千兆全双工、链路重协商、双向 ping 和双向 112 MiB TCP SHA-256 校验。LAN1 接线和 S1/S2 机械按压有 Stage 5 记录。Stage 6 收尾执行 `reboot -f`，经 `ty` 回到 U-Boot。当前驱动使用本地管理 MAC，只支持 legacy AP 模式，5 GHz AP 尚无实机验收。[Stage 5 基线](stage5.md)
+实测复验双核 SMP、445936 KiB Linux 内存、7 处保留区、11 个 NAND 只读分区、四路 LED、两颗 PHY，以及 S1/S2 的按下和松开。LAN1/`eth0` 和 LAN2/`eth1` 均通过千兆全双工、链路重协商、双向 ping 和双向各 112 MiB TCP SHA-256 校验。LAN1 换线首轮增加 16 个 RX FCS 错误，经 RAM 重启后复测增量为 0。最终 `reboot -f` 经 `ty` 返回 U-Boot，并释放串口。当前实机覆盖 2.4 GHz HE20 AP，驱动使用本地管理 MAC。 [Stage 5 基线](stage5.md)
 
 ## 固件与驱动
 
@@ -19,7 +19,7 @@
 | --- | --- |
 | WCPU 下载 | TCM 主机窗口 `0x20000000`，ACP 别名 `0x23000000`。DDR 保留区 `0x8e000000–0x8e3fffff`，WCPU 地址 `0x00800000`，ACP 别名 `0x27000000`。 |
 | Mailbox | 主机 TX/RX `0x26040110` / `0x26040114`，GIC SPI 101/102，WCPU reset 位于 `0x2600a300[0]`。 |
-| HCC 控制 | 消息头 12 字节。WID 709 查询版本，WID 800 注册主机 TXQ。WID 100/101/115 配置 VAP，WID 295/657 配置 Beacon，WID 120/121/122 管理 CCMP 密钥。 |
+| HCC 控制 | 消息头 12 字节。WID 709 查询版本，WID 800 注册主机 TXQ。WID 100/101/115 配置 VAP，WID 295/657 配置 Beacon，WID 2005 同步 HE 站点能力，WID 120/121/122 管理 CCMP 密钥。 |
 | 数据 | TX 经 CPU 构造三地址帧并通过 HCC 提交，RX 从 RPU coherent DMA 环读取。在驱动中对数据 TX 保持 20 ms 帧间隔，与管理帧共享固件队列。 |
 
 协议的帧偏移、站点索引、RX 描述符和原厂 TX MSDU 环的调试状态见 [WCPU 协议记录](stage6-wifi-protocol.md)。
@@ -50,10 +50,10 @@ bash port/stage6_wifi/build.sh
 
 ```powershell
 python -m pip install -r requirements.txt
-python tools/stage6_wifi.py --serial-port COM4 --host-ip 192.0.2.1 --board-ip 192.0.2.2 --skip-scan --try-join --ofdm --channel 6 --security open --qualify --tcp-interval-ms 1 --probe-reverse
-python tools/stage6_wifi.py --serial-port COM4 --host-ip 192.0.2.1 --board-ip 192.0.2.2 --skip-scan --try-join --ofdm --channel 6 --security wpa2 --qualify --tcp-interval-ms 1 --probe-reverse --regression
+python tools/stage6_wifi.py --serial-port COM4 --host-ip 192.0.2.1 --board-ip 192.0.2.2 --he --try-join --ofdm --channel 6 --security open --qualify --tcp-interval-ms 1 --physical-regression
+python tools/stage6_wifi.py --serial-port COM4 --host-ip 192.0.2.1 --board-ip 192.0.2.2 --he --try-join --ofdm --channel 6 --security wpa2 --qualify --tcp-interval-ms 1 --regression
 ```
 
-`--directory` 指定镜像目录，`--log` 指定本地串口日志。回归测试通过 `--backup` 读取本机 `SHA256SUMS.txt` 中的 `enva.bin` 摘要。默认日志为 `stage6-wifi.log`。已知反向 ICMP 失败会使 `--qualify` 返回失败状态。
+`--directory` 指定镜像目录，`--log` 指定本地串口日志，默认日志为 `stage6-wifi.log`。回归测试通过 `--backup` 读取本机 `SHA256SUMS.txt` 中的 `enva.bin` 摘要。`--he` 要求 Windows 报告 802.11ax 关联，`--ping-50` 单独执行双向 50 包 IPv4 ping。反向 IPv4 验收需要宿主机测试 WLAN 接口允许来自板端的 Echo Request。`--physical-regression` 在台架提示后采集 S2/WPS 和 S1/Reset 的按下及松开，单线接线时提示换到另一网口。
 
 台架以 115200 8N1 连接 `tiangong1 #`，通过 `tftpboot` 和 CRC32 核验加载三份镜像，再以 `bootm` 原位交接 DTB。脚本在启用 WCPU 之前核验 42 秒 `dw_wdt` 已生效。测试全程使用 RAM，NAND 分区保持只读。

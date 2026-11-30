@@ -4,7 +4,7 @@
 
 Mainline Linux bring-up for the HSAN Tiangong1 HBMB board (ID 600). Stage 3 adds read-only FMC SPI-NAND with hardware ECC and verifies all 11 factory partitions against the U-Boot backup. Stage 5 validates both gigabit ports, four panel LEDs, and both side buttons.
 
-Stage 6 在 HBMB 600 实机验证了 2.4 GHz 开放式和 WPA2-PSK/CCMP AP。两种模式均通过 AX211 关联、Windows 发起的 50 包 ping 和 10 MiB 无线 TCP SHA-256 校验。完整验收仍有反向 ICMP 和板级复测项。
+Stage 6 在 HBMB 600 实机验证了 2.4 GHz、20 MHz 的 802.11ax AP。开放式和 WPA2-PSK/CCMP 均通过 AX211 的 802.11ax 关联、双向各 50 包 ping 和 10 MiB 无线 TCP SHA-256 校验。双千兆口、S1/S2 和 NAND 只读保护均通过回归。
 
 - [Stage 6 无线 AP、构建与实机验收](docs/stage6-wifi.md)
 - [Stage 5 双千兆、GPIO 与无线摸底](docs/stage5.md)

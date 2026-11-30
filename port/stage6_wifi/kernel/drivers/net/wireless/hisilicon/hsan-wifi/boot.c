@@ -90,6 +90,9 @@
 #define TG1_CFG_HOST_TX_QUEUE	800
 #define TG1_CFG_STA_STATE	2002
 #define TG1_CFG_STA_RATES	2005
+#define TG1_PROTOCOL_11G	4
+#define TG1_PROTOCOL_HE		10
+#define TG1_HE_MCS_1SS_0_7	0xfffc
 #define TG1_STA_VAP		1
 #define TG1_AP_VAP		2
 #define TG1_RX_METADATA		48
@@ -104,6 +107,8 @@
 #define TG1_FIRST_LINK_STATION	160
 #define TG1_EQUIPMENT_LEN	272
 #define TG1_BEACON_RSN_LEN	64
+#define TG1_BEACON_MAX_LEN	856
+#define TG1_BEACON_TEST_LEN	192
 #define TG1_RPU_BASE		0x56000
 #define TG1_MAC_BAND_STRIDE	0x10000
 #define TG1_RPU_BUFFER_LENGTH	92
@@ -473,12 +478,13 @@ static int tg1_beacon_snapshot(struct tg1_wifi *wifi, bool transmit)
 {
 	const u32 chip = 0x61628;
 	const size_t header = TG1_HCC_HEADER + TG1_TX_METADATA;
+	const size_t fixed = offsetof(struct ieee80211_mgmt, u.beacon.variable);
 	void __iomem *vap, *beacon;
-	u8 packet[TG1_HCC_HEADER + TG1_TX_METADATA + 192] = {};
-	u8 *bytes = packet + header;
+	u8 *packet, *bytes;
 	u32 index, frame;
 	u16 len;
 	unsigned int i;
+	int err = 0;
 
 	index = readl(wifi->tcm + chip + 4 * (TG1_AP_VAP + 506));
 	if (!index)
@@ -493,14 +499,17 @@ static int tg1_beacon_snapshot(struct tg1_wifi *wifi, bool transmit)
 		 index, readb(vap + 4), readb(vap + 15), readb(vap + 16), frame, len);
 	dev_info(wifi->dev, "WCPU AP Beacon TX counters failed=%u sent=%u\n",
 		 readl(vap + 0x5d4), readl(vap + 0x5d8));
-	if (len < 36 || len > 856)
+	if (len < fixed || len > TG1_BEACON_MAX_LEN)
 		return -EBADMSG;
-	if (transmit && len > sizeof(packet) - header)
+	if (transmit && len > TG1_BEACON_TEST_LEN)
 		return -EMSGSIZE;
-	len = min_t(u16, len, sizeof(packet) - header);
 	beacon = tg1_fw_memory(wifi, frame, len);
 	if (!beacon)
 		return -EFAULT;
+	packet = kzalloc(header + len, GFP_KERNEL);
+	if (!packet)
+		return -ENOMEM;
+	bytes = packet + header;
 	memcpy_fromio(bytes, beacon, len);
 	if (transmit) {
 		packet[1] = 1;
@@ -511,12 +520,17 @@ static int tg1_beacon_snapshot(struct tg1_wifi *wifi, bool transmit)
 		packet[TG1_HCC_HEADER + 2] = 24;
 		put_unaligned_le16(TG1_AP_VAP - 1, packet + TG1_HCC_HEADER + 9);
 		packet[TG1_HCC_HEADER + 11] = 3;
-		return tg1_send_sync(wifi, packet, header + len);
+		err = tg1_send_sync(wifi, packet, header + len);
+	} else {
+		dev_info(wifi->dev, "WCPU AP Beacon HE capability=%u operation=%u\n",
+			 !!cfg80211_find_ext_ie(WLAN_EID_EXT_HE_CAPABILITY, bytes + fixed, len - fixed),
+			 !!cfg80211_find_ext_ie(WLAN_EID_EXT_HE_OPERATION, bytes + fixed, len - fixed));
+		for (i = 0; i < len; i += 64)
+			dev_info(wifi->dev, "WCPU AP Beacon +%u %*phN\n",
+				 i, min_t(u16, 64, len - i), bytes + i);
 	}
-	for (i = 0; i < len; i += 64)
-		dev_info(wifi->dev, "WCPU AP Beacon +%u %*phN\n",
-			 i, min_t(u16, 64, len - i), bytes + i);
-	return 0;
+	kfree(packet);
+	return err;
 }
 
 static void tg1_ring_receive(struct tg1_wifi *wifi, unsigned int index)
@@ -1201,6 +1215,8 @@ static u8 tg1_ap_protocol(const struct cfg80211_ap_settings *settings)
 	const u8 *rates;
 	unsigned int i;
 
+	if (settings->he_cap)
+		return TG1_PROTOCOL_HE;
 	if (settings->chandef.chan->band == NL80211_BAND_5GHZ)
 		return 0;
 	if (beacon->head_len <= fixed)
@@ -1215,7 +1231,7 @@ static u8 tg1_ap_protocol(const struct cfg80211_ap_settings *settings)
 		if (rate == 2 || rate == 4 || rate == 11 || rate == 22)
 			return 3;
 	}
-	return 4;
+	return TG1_PROTOCOL_11G;
 }
 
 static int tg1_start_ap(struct wiphy *wiphy, struct net_device *netdev,
@@ -1237,8 +1253,12 @@ static int tg1_start_ap(struct wiphy *wiphy, struct net_device *netdev,
 
 	if (!settings->ssid_len || settings->ssid_len > IEEE80211_MAX_SSID_LEN)
 		return -EINVAL;
-	if (settings->chandef.width != NL80211_CHAN_WIDTH_20_NOHT)
+	if (settings->he_cap) {
+		if (band || settings->chandef.width != NL80211_CHAN_WIDTH_20)
+			return -EOPNOTSUPP;
+	} else if (settings->chandef.width != NL80211_CHAN_WIDTH_20_NOHT) {
 		return -EOPNOTSUPP;
+	}
 	if (settings->privacy &&
 	    (crypto->wpa_versions != NL80211_WPA_VERSION_2 ||
 	     crypto->cipher_group != WLAN_CIPHER_SUITE_CCMP ||
@@ -1294,7 +1314,8 @@ static int tg1_start_ap(struct wiphy *wiphy, struct net_device *netdev,
 		smp_store_release(&wifi->ap_vap, true);
 		netif_carrier_on(netdev);
 		netif_wake_queue(netdev);
-		dev_info(wifi->dev, "WCPU consumed AP start on %u MHz\n", chan->center_freq);
+		dev_info(wifi->dev, "WCPU consumed AP start on %u MHz in protocol %u\n",
+			 chan->center_freq, protocol);
 	}
 unlock:
 	mutex_unlock(&wifi->state_lock);
@@ -1600,6 +1621,30 @@ static int tg1_del_sta_fw(struct tg1_wifi *wifi, u16 id, const u8 *mac)
 	return tg1_send_sync(wifi, frame, sizeof(frame));
 }
 
+static int tg1_sta_he_rates(const struct link_station_parameters *link, u8 *rates)
+{
+	const size_t fixed = sizeof(struct ieee80211_he_cap_elem);
+	const u8 *mcs;
+
+	if (!link->he_capa) {
+		rates[197] = TG1_PROTOCOL_11G;
+		return 0;
+	}
+	if (link->he_capa_len < fixed + 4)
+		return -EINVAL;
+	mcs = (const u8 *)link->he_capa + fixed;
+	if ((get_unaligned_le16(mcs) & 3) == 3 ||
+	    (get_unaligned_le16(mcs + 2) & 3) == 3)
+		return -EINVAL;
+
+	/* WID 2005 carries the HE handle at byte 2 and its MCS maps at byte 21. */
+	rates[2] = 1;
+	put_unaligned_le16(TG1_HE_MCS_1SS_0_7, rates + 21);
+	put_unaligned_le16(TG1_HE_MCS_1SS_0_7, rates + 23);
+	memset(rates + 25, 0xff, 8);
+	return 0;
+}
+
 static int tg1_add_sta(struct wiphy *wiphy, struct net_device *netdev, const u8 *mac,
 			struct station_parameters *params)
 {
@@ -1633,6 +1678,11 @@ static int tg1_add_sta(struct wiphy *wiphy, struct net_device *netdev, const u8 
 		memcpy(rates + 185, link->supported_rates, link->supported_rates_len);
 	rates[184] = link->supported_rates_len;
 	rates[197] = wifi->beacon[142];
+	if (rates[197] == TG1_PROTOCOL_HE) {
+		err = tg1_sta_he_rates(link, rates);
+		if (err)
+			return err;
+	}
 	put_unaligned_le16(id, state);
 	state[2] = 3;
 
@@ -1650,6 +1700,8 @@ static int tg1_add_sta(struct wiphy *wiphy, struct net_device *netdev, const u8 
 		sta->id = id;
 		sta->flags = params->sta_flags_set;
 		sta->associated_at = jiffies;
+		if (rates[2])
+			dev_info(wifi->dev, "WCPU HE peer %u mapped to 20 MHz 1SS MCS 0-7\n", id);
 	}
 	mutex_unlock(&wifi->state_lock);
 	return err;
@@ -2071,6 +2123,23 @@ static struct ieee80211_rate tg1_legacy_rates[] = {
 	{ .bitrate = 240 }, { .bitrate = 360 }, { .bitrate = 480 }, { .bitrate = 540 },
 };
 
+static const struct ieee80211_sband_iftype_data tg1_he_2g[] = {
+	{
+		.types_mask = BIT(NL80211_IFTYPE_AP),
+		.he_cap = {
+			.has_he = true,
+			.he_mcs_nss_supp = {
+				.rx_mcs_80 = cpu_to_le16(TG1_HE_MCS_1SS_0_7),
+				.tx_mcs_80 = cpu_to_le16(TG1_HE_MCS_1SS_0_7),
+				.rx_mcs_160 = cpu_to_le16(0xffff),
+				.tx_mcs_160 = cpu_to_le16(0xffff),
+				.rx_mcs_80p80 = cpu_to_le16(0xffff),
+				.tx_mcs_80p80 = cpu_to_le16(0xffff),
+			},
+		},
+	},
+};
+
 static const struct ieee80211_txrx_stypes tg1_mgmt_stypes[NUM_NL80211_IFTYPES] = {
 	[NL80211_IFTYPE_AP] = {
 		.tx = BIT(IEEE80211_STYPE_ASSOC_RESP >> 4) |
@@ -2108,6 +2177,12 @@ static void tg1_set_band(struct wiphy *wiphy, struct ieee80211_supported_band *b
 	band->n_channels = count;
 	band->bitrates = tg1_legacy_rates + rate_start;
 	band->n_bitrates = ARRAY_SIZE(tg1_legacy_rates) - rate_start;
+	if (id == NL80211_BAND_2GHZ) {
+		band->ht_cap.ht_supported = true;
+		band->ht_cap.mcs.rx_mask[0] = 0xff;
+		band->ht_cap.mcs.tx_params = IEEE80211_HT_MCS_TX_DEFINED;
+		ieee80211_set_sband_iftype_data(band, tg1_he_2g);
+	}
 	wiphy->bands[id] = band;
 }
 

@@ -29,7 +29,11 @@ RPU RX 基址为 `0x26056000 + 0x10000 × band`。普通和小缓冲区供给环
 
 启动 AP 使用 WID 100 创建模式 2 的 VAP，WID 0 写 MAC，WID 292 配置信道。随后设置 WID 5 的 SSID、WID 4 的基础设施 BSS 类型和 WID 115 的待启动状态。WID 295 接收 Beacon 参数，WID 657 配置发送速率。通过 WID 115、WID 101 进入工作状态后配置 WID 800 主机 TXQ。WID 295 的 284 字节载荷含偏移 0/4 的 Beacon 间隔和 DTIM、偏移 8 的 Privacy、偏移 9 起的 RSN IE、偏移 137 的隐藏 SSID 标志和偏移 142 的协议枚举。
 
+原厂 `11ax2g20` 的协议枚举为 10。`cfg80211` 提供 HE Capability 时，驱动将值 10 写入 WID 295 的偏移 142 和 WID 101 的偏移 1。WCPU 生成的 Beacon 含 HE Capability 和 HE Operation，分别为扩展 IE 35 和 36。驱动在 2.4 GHz `wiphy` 中声明 20 MHz、单流 MCS 0–7。WCPU 实机 Beacon 中的 RX/TX MCS map 均为 `0xfffa`，HE Operation 的 Basic MCS map 为 `0xfffc`。
+
 创建站点使用 HCC 0/9，整帧偏移 12/14/20/240 分别为主索引、MAC、AID、链路索引。驱动分配 `32 + AID − 1` 与 `160 + AID − 1`。WID 2005 和 2002 配置速率及关联状态。HCC 0/13 删除站点。
+
+WID 2005 的 200 字节载荷从偏移 2 起存放 62 字节 HE 站点结构。结构的首字节为 HE 标志，偏移 2 起保存 MAC 和 PHY 能力，偏移 19 起为三组 RX/TX MCS/NSS map。对应 WID 载荷的偏移为 21、25、29。驱动检查客户端第一条流的 RX 和 TX，分别在偏移 21、23 写入单流 MCS 0–7 的 `0xfffc`，并把更宽信道的 map 设置为 `0xffff`。legacy 速率数量和速率列表在偏移 184 和 185，当前协议在偏移 197。
 
 管理帧和当前 CPU 数据 TX 通过 HCC 0/8 提交。802.11 帧前有 48 字节控制区，偏移 0/2 是帧体长度和 802.11 头长度，字节 8 的高半字节为 TX token，偏移 9 是 LE16 对端索引。WID 499 或 511 回报 TX 状态和 token，状态 1 表示确认。管理 RX 是 HCC 1/14。
 
