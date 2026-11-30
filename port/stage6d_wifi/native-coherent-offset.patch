@@ -1,0 +1,73 @@
+--- a/drivers/net/wireless/hisilicon/hsan-wifi/boot.c
++++ b/drivers/net/wireless/hisilicon/hsan-wifi/boot.c
+@@ -157,6 +157,7 @@
+ #define TG1_MSDU_ORDER		11
+ #define TG1_MSDU_SLOTS		BIT(TG1_MSDU_ORDER)
+ #define TG1_MSDU_HEADROOM	20
++#define TG1_MSDU_DMA_OFFSET	2
+ #define TG1_MSDU_FROM_DS	BIT(21)
+ #define TG1_MSDU_LINK0		BIT(28)
+ #define TG1_MSDU_ASYNC		1
+@@ -1066,7 +1067,7 @@
+ 		struct tg1_msdu_slot *slot =
+ 			&ring->slots[ring->reclaimed & (TG1_TX_QUEUE_LIMIT - 1)];
+ 
+-		dma_free_coherent(wifi->dev, slot->len + TG1_MSDU_HEADROOM,
++		dma_free_coherent(wifi->dev, slot->len + TG1_MSDU_HEADROOM + TG1_MSDU_DMA_OFFSET,
+ 				  slot->data, slot->dma);
+ 		bytes += slot->len;
+ 		slot->data = NULL;
+@@ -1225,8 +1226,8 @@
+ 	struct tg1_msdu_ring *ring;
+ 	struct tg1_msdu_slot *slot;
+ 	unsigned int index, len = skb->len + TG1_MSDU_HEADROOM;
+-	dma_addr_t address;
+-	void *data;
++	dma_addr_t address, allocation_dma;
++	void *data, *allocation;
+ 	int ret = -ENOMEM;
+ 
+ 	if (peer >= TG1_MAX_STATIONS)
+@@ -1264,15 +1265,18 @@
+ 		goto out;
+ 	}
+ 	/* The descriptor arrays are already coherent. Isolate payload caching. */
+-	data = dma_alloc_coherent(wifi->dev, len, &address, GFP_KERNEL);
+-	if (!data)
++	allocation = dma_alloc_coherent(wifi->dev, len + TG1_MSDU_DMA_OFFSET,
++					&allocation_dma, GFP_KERNEL);
++	if (!allocation)
+ 		goto out;
++	data = allocation + TG1_MSDU_DMA_OFFSET;
++	address = allocation_dma + TG1_MSDU_DMA_OFFSET;
+ 	memset(data, 0, TG1_MSDU_HEADROOM);
+ 	ret = skb_copy_bits(skb, 0, data + TG1_MSDU_HEADROOM, skb->len);
+ 	if (ret)
+ 		goto free_data;
+-	slot->dma = address;
+-	slot->data = data;
++	slot->dma = allocation_dma;
++	slot->data = allocation;
+ 	slot->len = skb->len;
+ 	spin_lock_bh(&wifi->data_tx_queue.lock);
+ 	wifi->native_pending++;
+@@ -1299,8 +1303,8 @@
+ 		for (i = 0; i < ARRAY_SIZE(words); i++)
+ 			words[i] = readl(ring->cell + i * sizeof(u32));
+ 		dma_rmb();
+-		for (i = 0; i < TG1_MSDU_HEADROOM / sizeof(u32); i++)
+-			head_word |= READ_ONCE(((u32 *)data)[i]);
++		for (i = 0; i < TG1_MSDU_HEADROOM; i++)
++			head_word |= READ_ONCE(((u8 *)data)[i]);
+ 		if (!skb_copy_bits(skb, 0, expected, sizeof(expected))) {
+ 			for (i = 0; i < sizeof(observed); i++)
+ 				observed[i] = READ_ONCE(((u8 *)data)[TG1_MSDU_HEADROOM + i]);
+@@ -1324,7 +1328,7 @@
+ 	goto out;
+ 
+ free_data:
+-	dma_free_coherent(wifi->dev, len, data, address);
++	dma_free_coherent(wifi->dev, len + TG1_MSDU_DMA_OFFSET, allocation, allocation_dma);
+ 	goto out;
+ free_ring:
+ 	devm_kfree(wifi->dev, ring);

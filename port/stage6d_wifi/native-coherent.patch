@@ -1,0 +1,77 @@
+--- a/drivers/net/wireless/hisilicon/hsan-wifi/boot.c
++++ b/drivers/net/wireless/hisilicon/hsan-wifi/boot.c
+@@ -1066,10 +1066,9 @@
+ 		struct tg1_msdu_slot *slot =
+ 			&ring->slots[ring->reclaimed & (TG1_TX_QUEUE_LIMIT - 1)];
+ 
+-		dma_unmap_single(wifi->dev, slot->dma, slot->len + TG1_MSDU_HEADROOM,
+-				 DMA_TO_DEVICE);
++		dma_free_coherent(wifi->dev, slot->len + TG1_MSDU_HEADROOM,
++				  slot->data, slot->dma);
+ 		bytes += slot->len;
+-		kfree(slot->data);
+ 		slot->data = NULL;
+ 		ring->reclaimed = tg1_ring_advance(ring->reclaimed, TG1_MSDU_SLOTS);
+ 	}
+@@ -1264,17 +1263,14 @@
+ 		ret = -ENOSPC;
+ 		goto out;
+ 	}
+-	data = kzalloc(len, GFP_KERNEL);
++	/* The descriptor arrays are already coherent. Isolate payload caching. */
++	data = dma_alloc_coherent(wifi->dev, len, &address, GFP_KERNEL);
+ 	if (!data)
+ 		goto out;
++	memset(data, 0, TG1_MSDU_HEADROOM);
+ 	ret = skb_copy_bits(skb, 0, data + TG1_MSDU_HEADROOM, skb->len);
+ 	if (ret)
+ 		goto free_data;
+-	address = dma_map_single(wifi->dev, data, len, DMA_TO_DEVICE);
+-	if (dma_mapping_error(wifi->dev, address)) {
+-		ret = -EIO;
+-		goto free_data;
+-	}
+ 	slot->dma = address;
+ 	slot->data = data;
+ 	slot->len = skb->len;
+@@ -1289,15 +1285,30 @@
+ 	tx->submitted++;
+ 	dma_wmb();
+ 	writel(TG1_MSDU_LINK0 | (TG1_MSDU_ORDER << 16) | ring->producer, ring->cell + 8);
+-	if (tx->submitted == 1) {
++	if (tx->submitted <= 3) {
+ 		u32 bus_cell = TG1_DDR_BUS + wifi->tx_table_addr - TG1_DDR_WCPU +
+ 			       user * TG1_TX_TID_COUNT * TG1_TX_TABLE_CELL_SIZE;
+ 		u32 words[8];
+ 		unsigned int i;
++		u8 expected[ETH_HLEN];
++		u8 observed[ETH_HLEN];
++		u32 head_word = 0;
++		bool payload_matches = false;
+ 
+ 		wmb();
+ 		for (i = 0; i < ARRAY_SIZE(words); i++)
+ 			words[i] = readl(ring->cell + i * sizeof(u32));
++		dma_rmb();
++		for (i = 0; i < TG1_MSDU_HEADROOM / sizeof(u32); i++)
++			head_word |= READ_ONCE(((u32 *)data)[i]);
++		if (!skb_copy_bits(skb, 0, expected, sizeof(expected))) {
++			for (i = 0; i < sizeof(observed); i++)
++				observed[i] = READ_ONCE(((u8 *)data)[TG1_MSDU_HEADROOM + i]);
++			payload_matches = !memcmp(expected, observed, sizeof(expected));
++		}
++		dev_info(wifi->dev,
++			 "Native TX coherent ring %pad payload %pad size %u head_zero %u eth_match %u\n",
++			 &ring->dma, &address, len, !head_word, payload_matches);
+ 		dev_info(wifi->dev,
+ 			 "Native TX MSDU publish ACP %08x cell %08x %08x %08x %08x %08x %08x %08x %08x expected %08x %08x %08x slot %u %08x %08x\n",
+ 			 bus_cell, words[0], words[1], words[2], words[3], words[4], words[5],
+@@ -1313,7 +1324,7 @@
+ 	goto out;
+ 
+ free_data:
+-	kfree(data);
++	dma_free_coherent(wifi->dev, len, data, address);
+ 	goto out;
+ free_ring:
+ 	devm_kfree(wifi->dev, ring);

@@ -1,3 +1,4 @@
 * text=auto eol=lf
 # These files preserve the leading space on unified-diff context lines.
 port/stage6c_wifi/*.patch whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab
+port/stage6d_wifi/*.patch whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab

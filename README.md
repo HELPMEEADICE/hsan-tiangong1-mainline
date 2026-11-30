@@ -10,6 +10,9 @@ Stage 6b 默认支持原版 hostapd 2.12。AX211 通过 2.4 GHz HE20 和 5 GHz H
 
 Stage 6c 从 RAM 启动原厂 Linux 5.10，在真实下行流量中记录了 MAC TX 消费指针推进，并与主线 6.18.65 的原生 TX 故障现场对照。主线取包条件仍待确认，当前默认数据路径继续使用 Stage 6b 的 HCC 完成事件。
 
+Stage 6d 在实机确认 TX 环游标 bit 15 为绕回相位，并完成原厂 WOE、原厂 CPU 与主线原生 TX 的寄存器对照。coherent DMA、载荷地址偏移和 MAC Global 控制位试验均未恢复主线取包。交付镜像采用已验收的 HCC 完成路径。
+
+- [Stage 6d TX 环、DMA 与 MAC 寄存器差分](docs/stage6d-wifi.md)
 - [Stage 6c 原厂与主线 TX 实机对照](docs/stage6c-wifi.md)
 - [Stage 6b 无线 AP、STA 和原生 TX 诊断](docs/stage6b-wifi.md)
 - [Stage 6 无线 AP、构建与实机验收](docs/stage6-wifi.md)
