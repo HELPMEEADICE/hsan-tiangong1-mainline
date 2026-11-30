@@ -6,7 +6,7 @@ Mainline Linux bring-up for the HSAN Tiangong1 HBMB board (ID 600). Stage 3 adds
 
 Stage 6 在 HBMB 600 实机验证了 2.4 GHz、20 MHz 的 802.11ax AP。开放式和 WPA2-PSK/CCMP 均通过 AX211 的 802.11ax 关联、双向各 50 包 ping 和 10 MiB 无线 TCP SHA-256 校验。双千兆口、S1/S2 和 NAND 只读保护均通过回归。
 
-Stage 6b 使用原版 hostapd 2.12，通过 2.4 GHz HE20 和 5 GHz HE20/40/80 的 WPA2-PSK/CCMP 验证。原生 TX MSDU 路径仍为实机诊断选项，2.4 GHz 零发送超时目标待验收。
+Stage 6b 默认支持原版 hostapd 2.12。AX211 通过 2.4 GHz HE20 和 5 GHz HE20/40/80 的 WPA2-PSK/CCMP 验证。2.4 GHz HE20 与 5 GHz HE80 均完成双向各 50 MiB TCP SHA-256 校验，TX 超时增量为零。原生 TX MSDU 取包仍待定位，默认数据路径使用 HCC 完成事件驱动。
 
 - [Stage 6b 无线 AP、STA 和原生 TX 诊断](docs/stage6b-wifi.md)
 - [Stage 6 无线 AP、构建与实机验收](docs/stage6-wifi.md)

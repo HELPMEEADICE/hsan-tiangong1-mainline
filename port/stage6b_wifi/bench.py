@@ -243,6 +243,18 @@ def native_counters(snapshot):
     return tuple(int(value) for value in ring.groups() + flow.groups())
 
 
+def hcc_counters(snapshot):
+    flow = re.search(rb"(?m)^queued (\d+) inflight (\d+) sent (\d+) failed (\d+) timeouts (\d+)",
+                     snapshot)
+    hcc = re.search(rb"(?m)^hcc_posted (\d+) hcc_consumed (\d+) hcc_copied (\d+)", snapshot)
+    native = re.search(rb"(?m)^native active (\d+) pending (\d+) posted \d+ reclaimed \d+ irqs (\d+)",
+                       snapshot)
+    if not flow or not hcc or not native:
+        raise RuntimeError("WLAN TX flow counters are missing")
+    return tuple(int(value) for value in flow.groups() + hcc.groups() + native.groups())
+
+
+
 def connect_board(port=PORT):
     deadline = time.monotonic() + 12
     while time.monotonic() < deadline:
@@ -398,9 +410,8 @@ def test_wireless_data(console, status, args):
     if band_width in (20, 40, 80, 160) and band_width != args.width:
         console.note(f"AX211 link width {band_width} MHz differs from requested {args.width} MHz")
         return False
-    baseline.probe_board_connection(console)
     baseline.capture_windows_icmp(console, adapter)
-    shell(console, f"printf . >&9; ping -I wlan0 -s 56 -c 4 -W 1 {CLIENT} || true", timeout=8)
+    baseline.probe_board_connection(console)
     baseline.capture_windows_icmp(console, adapter)
     before = take_snapshot(console, "WLAN before TCP")
     size = args.mib * 1024 * 1024
@@ -447,6 +458,23 @@ def test_wireless_data(console, status, args):
                      f"IRQ +{irqs - irqs_before}, TX timeouts +{timeouts - timeouts_before}, "
                      f"pending/queued/inflight {pending}/{queued}/{inflight}")
         passed &= native_passed
+        if args.pause_native_tx:
+            check_watchdog(console)
+            shell(console, f"echo pause-native-tx >{baseline.BRINGUP} && sleep 1")
+            take_snapshot(console, "Native TX after WCPU scheduling disable")
+            shell(console, "printf . >&9; sleep 1")
+            take_snapshot(console, "Native TX after another second without scheduling")
+    else:
+        _, _, sent_before, failed_before, timeouts_before, _, _, _, _, _, irqs_before = hcc_counters(before)
+        queued, inflight, sent, failed, timeouts, posted, consumed, copied, active, pending, irqs = (
+            hcc_counters(after))
+        console.note(f"HCC TX sent +{sent - sent_before}, failed +{failed - failed_before}, "
+                     f"timeouts +{timeouts - timeouts_before}, native IRQ +{irqs - irqs_before}, "
+                     f"queued/inflight {queued}/{inflight}, posted/consumed/copied {posted}/{consumed}/{copied}")
+        if args.mib >= 50:
+            passed &= (sent > sent_before and timeouts == timeouts_before and irqs == irqs_before and
+                       not (queued or inflight or active or pending) and posted == consumed == copied)
+    baseline.capture_windows_icmp(console, adapter)
     return passed and pressure_passed
 
 
@@ -465,13 +493,18 @@ def main():
     parser.add_argument("--width", type=int, choices=(20, 40, 80), default=20)
     parser.add_argument("--regression", action="store_true")
     parser.add_argument("--native-tx", action="store_true")
+    parser.add_argument("--pause-native-tx", action="store_true",
+                        help="compare native IRQ and BA production before and after disabling scheduling")
     parser.add_argument("--sta-mlme", action="store_true",
-                        help="enable the station callbacks even when using the Stage 6 reference binary")
+                        help="request station callbacks on older Stage 6b images")
     parser.add_argument("--sta-join", action="store_true",
                         help="test the device as a station against an isolated AX211 peer AP")
     parser.add_argument("--open", action="store_true", help="use a temporary unencrypted test AP")
     parser.add_argument("--queue-stress", action="store_true", help="verify stop/wake under parallel TCP bursts")
-    parser.add_argument("--buttons", action="store_true", help="capture physical S1/S2 events during regression")
+    physical = parser.add_mutually_exclusive_group()
+    physical.add_argument("--buttons", action="store_true", help="capture physical S1/S2 events during regression")
+    physical.add_argument("--physical-regression", action="store_true",
+                          help="verify physical S1/S2 events and traffic on both LAN ports")
     parser.add_argument("--mib", type=int, choices=range(1, 65), default=50)
     parser.add_argument("--timeout", type=int, default=680, help="deadline in seconds per TCP direction")
     parser.add_argument("--ap-only", action="store_true", help="check AP initialization without an AX211 join")
@@ -484,17 +517,18 @@ def main():
         parser.error("--reference-hostapd and --reference-sha256 must be supplied together")
     if args.reference_sha256 and not re.fullmatch(r"[0-9a-f]{64}", args.reference_sha256):
         parser.error("--reference-sha256 must be a lowercase SHA-256 digest")
-    args.regression |= args.buttons
-    args.sta_mlme |= args.sta_join or not args.reference_hostapd
+    args.regression |= args.buttons or args.physical_regression
+    args.sta_mlme |= args.sta_join
     if not 15 <= args.timeout <= 1200:
         parser.error("--timeout must be between 15 and 1200 seconds")
     if args.native_tx and (args.sta_join or args.band != "2g"):
         parser.error("Qualify native TX in 2.4 GHz AP mode")
+    if args.pause_native_tx and not args.native_tx:
+        parser.error("--pause-native-tx requires --native-tx")
     if args.sta_join and args.band != "2g":
         parser.error("The AX211 lab hotspot uses 2.4 GHz")
     if args.band == "2g" and args.width != 20:
         parser.error("The 2.4 GHz qualification uses 20 MHz")
-    args.physical_regression = False
     args.skip_scan = True
     args.he = True
     args.dump_tx = False

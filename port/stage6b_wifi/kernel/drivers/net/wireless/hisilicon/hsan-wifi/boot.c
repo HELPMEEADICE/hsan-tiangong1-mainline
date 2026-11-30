@@ -107,7 +107,8 @@
 #define TG1_TX_METADATA		48
 #define TG1_TX_QUEUE_LIMIT	64
 #define TG1_TX_QUEUE_WAKE	32
-#define TG1_DATA_TX_TIMEOUT_MS	40
+#define TG1_DATA_TX_SLOW_MS	40
+#define TG1_DATA_TX_TIMEOUT_MS	200
 #define TG1_BSS_TRAILER		20
 #define TG1_SCAN_CHANNELS	43
 #define TG1_MAX_STATIONS	32
@@ -247,6 +248,7 @@ struct tg1_native_tx {
 	int irq;
 	bool requested;
 	bool active;
+	bool paused;
 	u64 irqs;
 	u64 reports;
 	u64 bad_reports;
@@ -263,12 +265,10 @@ struct tg1_sta_link {
 	u8 reply[768];
 	size_t reply_len;
 	u16 expected_subtype;
-	bool requested;
 	bool connected;
 };
 
 struct tg1_wifi {
-	struct cfg80211_ops ops;
 	struct tg1_sta_link sta_link;
 	struct device *dev;
 	void __iomem *tcm_load;
@@ -342,6 +342,8 @@ struct tg1_wifi {
 	u64 data_tx_ok;
 	u64 data_tx_timeout;
 	u64 data_tx_failed;
+	u64 data_tx_slow;
+	u32 data_tx_max_us;
 	u64 data_tx_stops;
 	u64 data_tx_wakes;
 	u16 data_seq;
@@ -1095,30 +1097,55 @@ static irqreturn_t tg1_native_irq(int irq, void *data)
 	struct tg1_native_tx *tx = &wifi->native_tx;
 	void __iomem *common = wifi->peri + TG1_MAC_COMMON_BASE;
 	void __iomem *lut = wifi->peri + TG1_MAC_LUT_BASE;
-	unsigned int count;
-	u16 producer;
+	__le32 raw[4] = {};
+	unsigned int count = 0;
+	u32 status, mask = 0, hw_read = 0, hw_write_entry = 0, hw_write;
+	u16 cursor;
+	bool sample, valid, has_report = false;
 
-	if (!(readl(common + TG1_COMMON_IRQ_STATUS) & TG1_MAC_TX_COMPLETE))
+	status = readl(common + TG1_COMMON_IRQ_STATUS);
+	if (!(status & TG1_MAC_TX_COMPLETE))
 		return IRQ_NONE;
 
+	sample = READ_ONCE(tx->irqs) < 5;
+	if (sample) {
+		mask = readl(common + TG1_COMMON_IRQ_MASK);
+		hw_read = readl(lut + TG1_BA_READ);
+		hw_write_entry = readl(lut + TG1_BA_WRITE);
+	}
 	writel(TG1_MAC_TX_COMPLETE, common + TG1_COMMON_IRQ_ACK);
 	mutex_lock(&tx->lock);
 	tx->irqs++;
-	producer = readl(lut + TG1_BA_WRITE);
-	if (!tg1_ring_count(tx->ba_read, producer, TG1_BA_SLOTS, &count)) {
+	cursor = tx->ba_read;
+	hw_write = readl(lut + TG1_BA_WRITE);
+	valid = tg1_ring_count(cursor, hw_write, TG1_BA_SLOTS, &count);
+	if (!valid) {
 		tx->bad_reports++;
-		goto out;
-	}
-	dma_rmb();
-	while (count--) {
-		u32 report = le32_to_cpu(READ_ONCE(tx->ba[tx->ba_read & TG1_RX_RING_INDEX][3]));
+	} else {
+		dma_rmb();
+		if (sample && count) {
+			memcpy(raw, tx->ba[cursor & TG1_RX_RING_INDEX], sizeof(raw));
+			has_report = true;
+		}
+		while (count--) {
+			u32 report = le32_to_cpu(READ_ONCE(tx->ba[tx->ba_read &
+								TG1_RX_RING_INDEX][3]));
 
-		tx->ba_read = tg1_ring_advance(tx->ba_read, TG1_BA_SLOTS);
-		tx->reports++;
-		tg1_native_reclaim(wifi, report);
+			tx->ba_read = tg1_ring_advance(tx->ba_read, TG1_BA_SLOTS);
+			tx->reports++;
+			tg1_native_reclaim(wifi, report);
+		}
+		writel(tx->ba_read, lut + TG1_BA_READ);
 	}
-	writel(tx->ba_read, lut + TG1_BA_READ);
-out:
+	if (sample) {
+		dev_info(wifi->dev,
+			 "Native TX BA sample %llu status %08x mask %08x RD %08x WR %08x SW %04x->%04x WR-drain %08x RD-after %08x status-after %08x present %u raw %08x %08x %08x %08x\n",
+			 tx->irqs, status, mask, hw_read, hw_write_entry, cursor, tx->ba_read,
+			 hw_write, readl(lut + TG1_BA_READ),
+			 readl(common + TG1_COMMON_IRQ_STATUS), has_report,
+			 le32_to_cpu(raw[0]), le32_to_cpu(raw[1]),
+			 le32_to_cpu(raw[2]), le32_to_cpu(raw[3]));
+	}
 	mutex_unlock(&tx->lock);
 	return IRQ_HANDLED;
 }
@@ -1169,6 +1196,7 @@ static int tg1_native_start(struct tg1_wifi *wifi)
 	tx->irq_mask = readl(common + TG1_COMMON_IRQ_MASK);
 	writel(TG1_MAC_TX_COMPLETE, common + TG1_COMMON_IRQ_ACK);
 	writel(~TG1_MAC_TX_COMPLETE, common + TG1_COMMON_IRQ_MASK);
+	tx->paused = false;
 	tx->active = true;
 	enable_irq(tx->irq);
 	dev_info(wifi->dev, "Native TX BA ring %pad read %#x IRQ %d\n", &tx->ba_dma,
@@ -1261,6 +1289,24 @@ static int tg1_native_push(struct tg1_wifi *wifi, u16 user, const struct sk_buff
 	tx->submitted++;
 	dma_wmb();
 	writel(TG1_MSDU_LINK0 | (TG1_MSDU_ORDER << 16) | ring->producer, ring->cell + 8);
+	if (tx->submitted == 1) {
+		u32 bus_cell = TG1_DDR_BUS + wifi->tx_table_addr - TG1_DDR_WCPU +
+			       user * TG1_TX_TID_COUNT * TG1_TX_TABLE_CELL_SIZE;
+		u32 words[8];
+		unsigned int i;
+
+		wmb();
+		for (i = 0; i < ARRAY_SIZE(words); i++)
+			words[i] = readl(ring->cell + i * sizeof(u32));
+		dev_info(wifi->dev,
+			 "Native TX MSDU publish ACP %08x cell %08x %08x %08x %08x %08x %08x %08x %08x expected %08x %08x %08x slot %u %08x %08x\n",
+			 bus_cell, words[0], words[1], words[2], words[3], words[4], words[5],
+			 words[6], words[7], lower_32_bits(ring->dma),
+			 lower_32_bits(ring->dma + TG1_MSDU_SLOTS * sizeof(__le32)),
+			 (u32)(TG1_MSDU_LINK0 | (TG1_MSDU_ORDER << 16) | ring->producer),
+			 index, le32_to_cpu(ring->entries[index]),
+			 le32_to_cpu(ring->entries[index + TG1_MSDU_SLOTS]));
+	}
 	tg1_native_update_txq(wifi, user, ring);
 	dma_wmb();
 	ret = TG1_MSDU_ASYNC;
@@ -1282,6 +1328,8 @@ static void tg1_native_kick(struct tg1_wifi *wifi)
 	u32 notify = BIT(0) | BIT(15) | (TG1_AP_VAP << 22);
 	unsigned int i, pending_user = 0;
 
+	if (tx->paused)
+		return;
 	mutex_lock(&tx->lock);
 	for (i = 0; i < TG1_MAX_STATIONS; i++) {
 		if (!tx->peers[i] || !tx->peers[i]->pending)
@@ -2041,8 +2089,7 @@ static int tg1_change_iface(struct wiphy *wiphy, struct net_device *netdev,
 	int err = 0;
 
 	mutex_lock(&wifi->state_lock);
-	if (type != NL80211_IFTYPE_AP &&
-	    (type != NL80211_IFTYPE_STATION || !wifi->sta_link.requested))
+	if (type != NL80211_IFTYPE_AP && type != NL80211_IFTYPE_STATION)
 		err = -EOPNOTSUPP;
 	else if (type != wifi->wdev.iftype && tg1_link_active(wifi))
 		err = -EBUSY;
@@ -2967,6 +3014,8 @@ unlock:
 
 static const struct cfg80211_ops tg1_cfg80211_ops = {
 	.change_virtual_intf = tg1_change_iface,
+	.connect = tg1_connect,
+	.disconnect = tg1_disconnect,
 	.scan = tg1_scan,
 	.abort_scan = tg1_abort_scan,
 	.start_ap = tg1_start_ap,
@@ -2984,7 +3033,7 @@ static const struct cfg80211_ops tg1_cfg80211_ops = {
 	.get_channel = tg1_get_channel,
 };
 
-static int tg1_data_tx(struct tg1_wifi *wifi, const struct sk_buff *skb)
+static int tg1_data_tx(struct tg1_wifi *wifi, const struct sk_buff *skb, u32 *completion_us)
 {
 	static const u8 llc[] = { 0xaa, 0xaa, 0x03, 0, 0, 0 };
 	const size_t control = TG1_HCC_HEADER + TG1_TX_METADATA;
@@ -3024,8 +3073,11 @@ static int tg1_data_tx(struct tg1_wifi *wifi, const struct sk_buff *skb)
 	if (encrypt && !key_installed)
 		return -ENOKEY;
 	if (wifi->native_tx.active && !is_multicast_ether_addr(ether->h_dest) &&
-	    ether->h_proto != htons(ETH_P_PAE))
+	    ether->h_proto != htons(ETH_P_PAE)) {
+		if (wifi->native_tx.paused)
+			return -ESHUTDOWN;
 		return tg1_native_push(wifi, user, skb);
+	}
 	if (READ_ONCE(wifi->data_wait_id) != U8_MAX) {
 		/* A timed-out transfer may still reach the MAC. Retire it before
 		 * reusing its token or submitting another data MPDU.
@@ -3081,8 +3133,11 @@ static int tg1_data_tx(struct tg1_wifi *wifi, const struct sk_buff *skb)
 		}
 	}
 	if (!err) {
+		ktime_t submitted = ktime_get();
+
 		/* HCC completion frees the DMA buffer. Wait for MAC completion before
-		 * feeding another MPDU into the firmware's management TX queue.
+		 * feeding another MPDU into the firmware's management TX queue. Give
+		 * firmware time for contention and retries on the active channel.
 		 */
 		reinit_completion(&wifi->data_done);
 		WRITE_ONCE(wifi->data_wait_id, wifi->data_token);
@@ -3091,8 +3146,11 @@ static int tg1_data_tx(struct tg1_wifi *wifi, const struct sk_buff *skb)
 			if (!wait_for_completion_timeout(&wifi->data_done,
 							 msecs_to_jiffies(TG1_DATA_TX_TIMEOUT_MS)))
 				err = -ETIMEDOUT;
-			else if (wifi->data_status != 1)
-				err = -EIO;
+			else {
+				*completion_us = ktime_us_delta(ktime_get(), submitted);
+				if (wifi->data_status != 1)
+					err = -EIO;
+			}
 		}
 		if (err != -ETIMEDOUT)
 			WRITE_ONCE(wifi->data_wait_id, U8_MAX);
@@ -3116,6 +3174,7 @@ static void tg1_data_tx_work(struct work_struct *work)
 	unsigned int batch = 0;
 
 	for (;;) {
+		u32 completion_us = 0;
 		int err;
 
 		spin_lock_bh(&queue->lock);
@@ -3135,7 +3194,7 @@ static void tg1_data_tx_work(struct work_struct *work)
 		 * transfer completion alone does not return the MAC credit.
 		 */
 		mutex_lock(&wifi->state_lock);
-		err = tg1_data_tx(wifi, skb);
+		err = tg1_data_tx(wifi, skb, &completion_us);
 		if (err == TG1_MSDU_ASYNC && ++batch == 8) {
 			tg1_native_kick(wifi);
 			batch = 0;
@@ -3144,6 +3203,9 @@ static void tg1_data_tx_work(struct work_struct *work)
 
 		spin_lock_bh(&queue->lock);
 		wifi->data_tx_inflight = false;
+		if (completion_us > TG1_DATA_TX_SLOW_MS * USEC_PER_MSEC)
+			wifi->data_tx_slow++;
+		wifi->data_tx_max_us = max(wifi->data_tx_max_us, completion_us);
 		if (err < 0) {
 			if (err == -ETIMEDOUT)
 				wifi->data_tx_timeout++;
@@ -3314,12 +3376,7 @@ static int tg1_register_wlan(struct tg1_wifi *wifi)
 	if (wifi->wiphy)
 		return 0;
 	dev_notice(wifi->dev, "Allocating cfg80211 device\n");
-	wifi->ops = tg1_cfg80211_ops;
-	if (wifi->sta_link.requested) {
-		wifi->ops.connect = tg1_connect;
-		wifi->ops.disconnect = tg1_disconnect;
-	}
-	wiphy = wiphy_new(&wifi->ops, sizeof(wifi));
+	wiphy = wiphy_new(&tg1_cfg80211_ops, sizeof(wifi));
 	if (!wiphy)
 		return -ENOMEM;
 	*(struct tg1_wifi **)wiphy_priv(wiphy) = wifi;
@@ -3327,9 +3384,7 @@ static int tg1_register_wlan(struct tg1_wifi *wifi)
 	wiphy_work_init(&wifi->mgmt_report_work, tg1_mgmt_report_work);
 	INIT_LIST_HEAD(&wifi->mgmt_reports);
 	set_wiphy_dev(wiphy, wifi->dev);
-	wiphy->interface_modes = BIT(NL80211_IFTYPE_AP);
-	if (wifi->sta_link.requested)
-		wiphy->interface_modes |= BIT(NL80211_IFTYPE_STATION);
+	wiphy->interface_modes = BIT(NL80211_IFTYPE_AP) | BIT(NL80211_IFTYPE_STATION);
 	wiphy->flags |= WIPHY_FLAG_REPORTS_OBSS;
 	wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_BEACON_RATE_LEGACY);
 	wiphy->mgmt_stypes = tg1_mgmt_stypes;
@@ -3392,13 +3447,16 @@ static ssize_t bringup_store(struct device *dev, struct device_attribute *attr,
 	} else if (sysfs_streq(buf, "host-ready") && wifi->running) {
 		err = tg1_host_ready(wifi);
 	} else if (sysfs_streq(buf, "sta-mlme") && wifi->host_ready && !wifi->wiphy) {
-		wifi->sta_link.requested = true;
+		/* Older bench clients request the callbacks before registration. */
 		err = 0;
 	} else if (sysfs_streq(buf, "register") && wifi->host_ready) {
 		err = tg1_register_wlan(wifi);
 	} else if (sysfs_streq(buf, "native-tx") && wifi->host_ready && !wifi->ap_vap) {
 		wifi->native_tx.requested = true;
 		err = 0;
+	} else if (sysfs_streq(buf, "pause-native-tx") && wifi->native_tx.active) {
+		wifi->native_tx.paused = true;
+		err = tg1_native_schedule(wifi, false);
 	} else if (sysfs_streq(buf, "dump-beacon") && wifi->ap_vap) {
 		err = tg1_beacon_snapshot(wifi, false);
 	} else if (sysfs_streq(buf, "dump-tx") && wifi->ap_vap) {
@@ -3426,12 +3484,14 @@ static ssize_t tx_flow_show(struct device *dev, struct device_attribute *attr, c
 	spin_lock_bh(&wifi->data_tx_queue.lock);
 	len = sysfs_emit(buf,
 			 "queued %u inflight %u sent %llu failed %llu timeouts %llu stops %llu wakes %llu\n"
-			 "hcc_posted %u hcc_consumed %u hcc_copied %u hcc_wraps %u\n",
+			 "hcc_posted %u hcc_consumed %u hcc_copied %u hcc_wraps %u\n"
+			 "hcc_mac_slow %llu hcc_mac_max_us %u\n",
 			 wifi->data_tx_queue.qlen, wifi->data_tx_inflight,
 			 wifi->data_tx_ok, wifi->data_tx_failed, wifi->data_tx_timeout,
 			 wifi->data_tx_stops, wifi->data_tx_wakes, posted,
 			 le32_to_cpu(READ_ONCE(ring->consumed)),
-			 le32_to_cpu(READ_ONCE(ring->copied)), posted / TG1_RING_SLOTS);
+			 le32_to_cpu(READ_ONCE(ring->copied)), posted / TG1_RING_SLOTS,
+			 wifi->data_tx_slow, wifi->data_tx_max_us);
 	spin_unlock_bh(&wifi->data_tx_queue.lock);
 	len += sysfs_emit_at(buf, len, "native active %u pending %u posted %llu reclaimed %llu irqs %llu reports %llu bad %llu ba_read %#x no_progress %llu\n",
 			     wifi->native_tx.active, wifi->native_pending, wifi->native_tx.submitted,
