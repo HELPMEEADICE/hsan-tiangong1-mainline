@@ -4,6 +4,7 @@
 /src/
 /tftp/
 /port/stage6_wifi/firmware/
+/port/stage6b_wifi/firmware/
 /.venv/
 __pycache__/
 *.py[cod]

@@ -6,6 +6,9 @@ Mainline Linux bring-up for the HSAN Tiangong1 HBMB board (ID 600). Stage 3 adds
 
 Stage 6 在 HBMB 600 实机验证了 2.4 GHz、20 MHz 的 802.11ax AP。开放式和 WPA2-PSK/CCMP 均通过 AX211 的 802.11ax 关联、双向各 50 包 ping 和 10 MiB 无线 TCP SHA-256 校验。双千兆口、S1/S2 和 NAND 只读保护均通过回归。
 
+Stage 6b 使用原版 hostapd 2.12，通过 2.4 GHz HE20 和 5 GHz HE20/40/80 的 WPA2-PSK/CCMP 验证。原生 TX MSDU 路径仍为实机诊断选项，2.4 GHz 零发送超时目标待验收。
+
+- [Stage 6b 无线 AP、STA 和原生 TX 诊断](docs/stage6b-wifi.md)
 - [Stage 6 无线 AP、构建与实机验收](docs/stage6-wifi.md)
 - [Stage 5 双千兆、GPIO 与无线摸底](docs/stage5.md)
 - [Stage 4 GEMAC2 千兆以太网与 PIE DMA](docs/stage4.md)
@@ -34,6 +37,8 @@ bash port/stage5/build.sh
 Stage 4 和 Stage 5 分别在 `build/stage4/artifacts/` 和 `build/stage5/artifacts/` 生成镜像、DTB 和 SHA-256 清单。
 
 Stage 6 复用 Stage 5 构建结果，再组装独立的无线 RAM initramfs。原厂文件从本机备份提取，工具依赖和生成步骤见 [Stage 6 构建说明](docs/stage6-wifi.md#构建)。
+
+Stage 6b 使用独立内核构建目录，原版 hostapd 与可选 STA 测试工具见 [Stage 6b 构建说明](docs/stage6b-wifi.md#构建)。
 
 ## RAM 启动
 
