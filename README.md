@@ -12,6 +12,9 @@ Stage 6c 从 RAM 启动原厂 Linux 5.10，在真实下行流量中记录了 MAC
 
 Stage 6d 在实机确认 TX 环游标 bit 15 为绕回相位，并完成原厂 WOE、原厂 CPU 与主线原生 TX 的寄存器对照。coherent DMA、载荷地址偏移和 MAC Global 控制位试验均未恢复主线取包。交付镜像采用已验收的 HCC 完成路径。
 
+Stage 6e 修正 WCPU 链路 peer 索引与双频硬件链路映射，发布镜像默认采用原生 MAC TX。原版 hostapd 2.12 在 2.4 GHz HE20 和 5 GHz HE80 均通过双向各 50 MiB TCP 与 SHA-256 校验，DMA 提交与回收计数一致，TX 超时为零。
+
+- [Stage 6e 原生 MAC TX 根因、构建与双频验收](docs/stage6e-wifi.md)
 - [Stage 6d TX 环、DMA 与 MAC 寄存器差分](docs/stage6d-wifi.md)
 - [Stage 6c 原厂与主线 TX 实机对照](docs/stage6c-wifi.md)
 - [Stage 6b 无线 AP、STA 和原生 TX 诊断](docs/stage6b-wifi.md)
@@ -45,6 +48,8 @@ Stage 4 和 Stage 5 分别在 `build/stage4/artifacts/` 和 `build/stage5/artifa
 Stage 6 复用 Stage 5 构建结果，再组装独立的无线 RAM initramfs。原厂文件从本机备份提取，工具依赖和生成步骤见 [Stage 6 构建说明](docs/stage6-wifi.md#构建)。
 
 Stage 6b 使用独立内核构建目录，原版 hostapd 与可选 STA 测试工具见 [Stage 6b 构建说明](docs/stage6b-wifi.md#构建)。
+
+Stage 6e 在独立内核构建目录应用原生 TX 补丁，复用 Stage 6b 的原版 hostapd 和板级 DTB。发布镜像与故障对照的生成步骤见 [Stage 6e 构建说明](docs/stage6e-wifi.md#构建与复测)。
 
 ## RAM 启动
 

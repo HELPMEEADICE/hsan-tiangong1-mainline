@@ -1,0 +1,29 @@
+--- boot.c
++++ boot.c
+@@ -1067,7 +1067,7 @@
+ 			&ring->slots[ring->reclaimed & (TG1_TX_QUEUE_LIMIT - 1)];
+ 
+ 		dma_unmap_single(wifi->dev, slot->dma, slot->len + TG1_MSDU_HEADROOM,
+-				 DMA_TO_DEVICE);
++				 DMA_BIDIRECTIONAL);
+ 		bytes += slot->len;
+ 		kfree(slot->data);
+ 		slot->data = NULL;
+@@ -1270,7 +1270,8 @@
+ 	ret = skb_copy_bits(skb, 0, data + TG1_MSDU_HEADROOM, skb->len);
+ 	if (ret)
+ 		goto free_data;
+-	address = dma_map_single(wifi->dev, data, len, DMA_TO_DEVICE);
++	/* MAC also writes the MSDU header before reporting completion. */
++	address = dma_map_single(wifi->dev, data, len, DMA_BIDIRECTIONAL);
+ 	if (dma_mapping_error(wifi->dev, address)) {
+ 		ret = -EIO;
+ 		goto free_data;
+@@ -3622,6 +3623,7 @@
+ 		return 0;
+ 	if (wifi->native_tx.irq < 0)
+ 		return wifi->native_tx.irq;
++	wifi->native_tx.requested = true;
+ 	return devm_request_threaded_irq(dev, wifi->native_tx.irq, NULL, tg1_native_irq,
+ 					 IRQF_ONESHOT | IRQF_NO_AUTOEN, "tg1-wifi-ba", wifi);
+ }

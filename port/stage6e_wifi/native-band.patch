@@ -1,0 +1,61 @@
+--- boot.c
++++ boot.c
+@@ -245,6 +245,7 @@
+ 	u32 notify_addr;
+ 	u32 irq_mask;
+ 	u16 ba_read;
++	u8 band;
+ 	int irq;
+ 	bool requested;
+ 	bool active;
+@@ -1153,15 +1154,16 @@
+ static int tg1_native_schedule(struct tg1_wifi *wifi, bool enable)
+ {
+ 	u8 message[TG1_HCC_HEADER + 4] = { [1] = 1, [3] = TG1_AP_VAP,
+-		[4] = sizeof(message), [6] = 41, [12] = enable, [13] = 1 };
++		[4] = sizeof(message), [6] = 41, [12] = enable, [13] = 1,
++		[14] = wifi->native_tx.band };
+ 
+ 	return tg1_send_sync(wifi, message, sizeof(message));
+ }
+ 
+-static int tg1_native_start(struct tg1_wifi *wifi)
++static int tg1_native_start(struct tg1_wifi *wifi, unsigned int band)
+ {
+ 	struct tg1_native_tx *tx = &wifi->native_tx;
+-	void __iomem *mac = wifi->peri + TG1_MAC_GLOBAL_BASE;
++	void __iomem *mac = wifi->peri + TG1_MAC_GLOBAL_BASE + TG1_MAC_BAND_STRIDE * band;
+ 	void __iomem *lut = wifi->peri + TG1_MAC_LUT_BASE;
+ 	void __iomem *common = wifi->peri + TG1_MAC_COMMON_BASE;
+ 	int err;
+@@ -1170,7 +1172,9 @@
+ 		return 0;
+ 	if (tx->irq <= 0 || wifi->native_pending)
+ 		return -EBUSY;
+-	tx->notify = tg1_fw_memory(wifi, tx->notify_addr + TG1_TX_NOTIFY_OFFSET, 4);
++	tx->band = band;
++	tx->notify = tg1_fw_memory(wifi, tx->notify_addr + TG1_TX_NOTIFY_OFFSET +
++				    band * sizeof(u32), sizeof(u32));
+ 	if (!tx->notify)
+ 		return -EINVAL;
+ 	if (!tx->ba) {
+@@ -1325,7 +1329,7 @@
+ static void tg1_native_kick(struct tg1_wifi *wifi)
+ {
+ 	struct tg1_native_tx *tx = &wifi->native_tx;
+-	u32 notify = BIT(0) | BIT(15) | (TG1_AP_VAP << 22);
++	u32 notify = BIT(0) | BIT(15) | ((u32)tx->band << 20) | (TG1_AP_VAP << 22);
+ 	unsigned int i, pending_user = 0;
+ 
+ 	if (tx->paused)
+@@ -1998,8 +2002,8 @@
+ 		err = tg1_set_host_tx_schedule(wifi);
+ 	if (!err)
+ 		err = tg1_start_data_rx(wifi, band);
+-	if (!err && !band)
+-		err = tg1_native_start(wifi);
++	if (!err)
++		err = tg1_native_start(wifi, band);
+ 	if (err && wifi->data_rx.rpu)
+ 		tg1_stop_data_rx(wifi);
+ 	if (err) {

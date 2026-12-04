@@ -1,0 +1,222 @@
+--- boot.c
++++ boot.c
+@@ -237,8 +237,8 @@
+ struct tg1_native_tx {
+ 	struct mutex lock;
+ 	void __iomem *notify;
+-	__le32 (*ba)[4];
+-	dma_addr_t ba_dma;
++	__le32 (*ba[2])[4];
++	dma_addr_t ba_dma[2];
+ 	struct tg1_msdu_ring *peers[TG1_MAX_STATIONS];
+ 	void *peer_context[TG1_MAX_STATIONS];
+ 	dma_addr_t peer_context_dma[TG1_MAX_STATIONS];
+@@ -583,7 +583,8 @@
+ static void tg1_native_mac_snapshot(struct tg1_wifi *wifi, void __iomem *band)
+ {
+ 	void __iomem *common = wifi->peri + TG1_MAC_COMMON_BASE;
+-	void __iomem *global = wifi->peri + TG1_MAC_GLOBAL_BASE;
++	u8 link = wifi->native_tx.band;
++	void __iomem *global = wifi->peri + TG1_MAC_GLOBAL_BASE + TG1_MAC_BAND_STRIDE * link;
+ 	void __iomem *lut = wifi->peri + TG1_MAC_LUT_BASE;
+ 	void __iomem *tpu = wifi->peri + TG1_TPU_BASE;
+ 	void __iomem *rpu = wifi->peri + TG1_RPU_BASE;
+@@ -668,11 +669,13 @@
+ 
+ 			dev_info(wifi->dev, "Native TX MSDU physical alias %08x %08x %08x rptr %08x\n",
+ 				 readl(physical), readl(physical + 4),
+-				 readl(physical + 8), readl(physical + 16));
++				 readl(physical + 8),
++				 readl(physical + 16 + sizeof(u32) * wifi->native_tx.band));
+ 		}
+ 	}
+ 	if (wifi->native_tx.active) {
+-		void __iomem *global = wifi->peri + TG1_MAC_GLOBAL_BASE;
++		u8 link = wifi->native_tx.band;
++		void __iomem *global = wifi->peri + TG1_MAC_GLOBAL_BASE + TG1_MAC_BAND_STRIDE * link;
+ 		void __iomem *lut = wifi->peri + TG1_MAC_LUT_BASE;
+ 		u8 *table = wifi->tx_sched_table;
+ 		u8 *tid = table + 2224 + 64 * TG1_FIRST_STATION;
+@@ -700,11 +703,11 @@
+ 			 get_unaligned_le16(tid), get_unaligned_le32(tid + 32));
+ 		dma_rmb();
+ 		dev_info(wifi->dev, "Native TX BA first %08x %08x %08x %08x last %08x\n",
+-			 le32_to_cpu(READ_ONCE(wifi->native_tx.ba[0][0])),
+-			 le32_to_cpu(READ_ONCE(wifi->native_tx.ba[0][1])),
+-			 le32_to_cpu(READ_ONCE(wifi->native_tx.ba[0][2])),
+-			 le32_to_cpu(READ_ONCE(wifi->native_tx.ba[0][3])),
+-			 le32_to_cpu(READ_ONCE(wifi->native_tx.ba[TG1_BA_SLOTS - 1][3])));
++			 le32_to_cpu(READ_ONCE(wifi->native_tx.ba[link][0][0])),
++			 le32_to_cpu(READ_ONCE(wifi->native_tx.ba[link][0][1])),
++			 le32_to_cpu(READ_ONCE(wifi->native_tx.ba[link][0][2])),
++			 le32_to_cpu(READ_ONCE(wifi->native_tx.ba[link][0][3])),
++			 le32_to_cpu(READ_ONCE(wifi->native_tx.ba[link][TG1_BA_SLOTS - 1][3])));
+ 		if (scheduler && band && cache && callback)
+ 			dev_info(wifi->dev,
+ 				 "Native TX WCPU schedule cfg %#x ids %#x selected %u returns %u flags %#x cache DMA %#x bitmap %#x count %u alg %x/%x\n",
+@@ -1053,7 +1056,7 @@
+ 	ring = tx->peers[user - TG1_FIRST_STATION];
+ 	if (!ring)
+ 		goto invalid;
+-	rptr = readl(ring->cell + 16);
++	rptr = readl(ring->cell + 16 + sizeof(u32) * tx->band);
+ 	if (!tg1_ring_count(ring->reclaimed, rptr, TG1_MSDU_SLOTS, &count) ||
+ 	    count > ring->pending)
+ 		goto invalid;
+@@ -1098,6 +1101,8 @@
+ 	struct tg1_native_tx *tx = &wifi->native_tx;
+ 	void __iomem *common = wifi->peri + TG1_MAC_COMMON_BASE;
+ 	void __iomem *lut = wifi->peri + TG1_MAC_LUT_BASE;
++	const u32 link_offset = sizeof(u32) * tx->band;
++	const u32 complete = TG1_MAC_TX_COMPLETE << tx->band;
+ 	__le32 raw[4] = {};
+ 	unsigned int count = 0;
+ 	u32 status, mask = 0, hw_read = 0, hw_write_entry = 0, hw_write;
+@@ -1105,44 +1110,44 @@
+ 	bool sample, valid, has_report = false;
+ 
+ 	status = readl(common + TG1_COMMON_IRQ_STATUS);
+-	if (!(status & TG1_MAC_TX_COMPLETE))
++	if (!(status & complete))
+ 		return IRQ_NONE;
+ 
+ 	sample = READ_ONCE(tx->irqs) < 5;
+ 	if (sample) {
+ 		mask = readl(common + TG1_COMMON_IRQ_MASK);
+-		hw_read = readl(lut + TG1_BA_READ);
+-		hw_write_entry = readl(lut + TG1_BA_WRITE);
+-	}
+-	writel(TG1_MAC_TX_COMPLETE, common + TG1_COMMON_IRQ_ACK);
++		hw_read = readl(lut + TG1_BA_READ + link_offset);
++		hw_write_entry = readl(lut + TG1_BA_WRITE + link_offset);
++	}
++	writel(complete, common + TG1_COMMON_IRQ_ACK);
+ 	mutex_lock(&tx->lock);
+ 	tx->irqs++;
+ 	cursor = tx->ba_read;
+-	hw_write = readl(lut + TG1_BA_WRITE);
++	hw_write = readl(lut + TG1_BA_WRITE + link_offset);
+ 	valid = tg1_ring_count(cursor, hw_write, TG1_BA_SLOTS, &count);
+ 	if (!valid) {
+ 		tx->bad_reports++;
+ 	} else {
+ 		dma_rmb();
+ 		if (sample && count) {
+-			memcpy(raw, tx->ba[cursor & TG1_RX_RING_INDEX], sizeof(raw));
++			memcpy(raw, tx->ba[tx->band][cursor & TG1_RX_RING_INDEX], sizeof(raw));
+ 			has_report = true;
+ 		}
+ 		while (count--) {
+-			u32 report = le32_to_cpu(READ_ONCE(tx->ba[tx->ba_read &
++			u32 report = le32_to_cpu(READ_ONCE(tx->ba[tx->band][tx->ba_read &
+ 								TG1_RX_RING_INDEX][3]));
+ 
+ 			tx->ba_read = tg1_ring_advance(tx->ba_read, TG1_BA_SLOTS);
+ 			tx->reports++;
+ 			tg1_native_reclaim(wifi, report);
+ 		}
+-		writel(tx->ba_read, lut + TG1_BA_READ);
++		writel(tx->ba_read, lut + TG1_BA_READ + link_offset);
+ 	}
+ 	if (sample) {
+ 		dev_info(wifi->dev,
+ 			 "Native TX BA sample %llu status %08x mask %08x RD %08x WR %08x SW %04x->%04x WR-drain %08x RD-after %08x status-after %08x present %u raw %08x %08x %08x %08x\n",
+ 			 tx->irqs, status, mask, hw_read, hw_write_entry, cursor, tx->ba_read,
+-			 hw_write, readl(lut + TG1_BA_READ),
++			 hw_write, readl(lut + TG1_BA_READ + link_offset),
+ 			 readl(common + TG1_COMMON_IRQ_STATUS), has_report,
+ 			 le32_to_cpu(raw[0]), le32_to_cpu(raw[1]),
+ 			 le32_to_cpu(raw[2]), le32_to_cpu(raw[3]));
+@@ -1166,6 +1171,8 @@
+ 	void __iomem *mac = wifi->peri + TG1_MAC_GLOBAL_BASE + TG1_MAC_BAND_STRIDE * band;
+ 	void __iomem *lut = wifi->peri + TG1_MAC_LUT_BASE;
+ 	void __iomem *common = wifi->peri + TG1_MAC_COMMON_BASE;
++	u32 link_offset = sizeof(u32) * band;
++	u32 complete = TG1_MAC_TX_COMPLETE << band;
+ 	int err;
+ 
+ 	if (!tx->requested)
+@@ -1177,33 +1184,35 @@
+ 				    band * sizeof(u32), sizeof(u32));
+ 	if (!tx->notify)
+ 		return -EINVAL;
+-	if (!tx->ba) {
+-		tx->ba = dmam_alloc_coherent(wifi->dev, TG1_BA_SLOTS * sizeof(*tx->ba),
+-					     &tx->ba_dma, GFP_KERNEL);
+-		if (!tx->ba)
++	if (!tx->ba[band]) {
++		tx->ba[band] = dmam_alloc_coherent(wifi->dev, TG1_BA_SLOTS * sizeof(*tx->ba[band]),
++					     &tx->ba_dma[band], GFP_KERNEL);
++		if (!tx->ba[band])
+ 			return -ENOMEM;
+ 	}
+ 	err = tg1_native_schedule(wifi, true);
+ 	if (err)
+ 		return err;
+ 
+-	tx->ba_read = readl(lut + TG1_BA_WRITE);
+-	writel(tx->ba_read, lut + TG1_BA_READ);
+-	writel(0, lut + TG1_BA_BASE_HI);
+-	writel(lower_32_bits(tx->ba_dma), lut + TG1_BA_BASE_LO);
+-	writel((readl(lut + TG1_BA_DEPTH) & 0xffff0000) | TG1_BA_SLOTS, lut + TG1_BA_DEPTH);
++	tx->ba_read = readl(lut + TG1_BA_WRITE + link_offset);
++	writel(tx->ba_read, lut + TG1_BA_READ + link_offset);
++	writel(0, lut + TG1_BA_BASE_HI + link_offset);
++	writel(lower_32_bits(tx->ba_dma[band]), lut + TG1_BA_BASE_LO + link_offset);
++	writel((readl(lut + TG1_BA_DEPTH + link_offset) & 0xffff0000) | TG1_BA_SLOTS,
++	       lut + TG1_BA_DEPTH + link_offset);
+ 	writel((readl(lut + 0x58) | BIT(9)) & ~BIT(11), lut + 0x58);
+ 	dev_info(wifi->dev, "Native TX LUT control %#x BA control %#x\n",
+ 		 readl(lut + 8), readl(lut + 0x58));
+ 	writel(readl(common + 0x7c) | BIT(7), common + 0x7c);
+-	writel(readl(mac + 0x1c) & ~3, mac + 0x1c);
++	/* The MAC Global MLO link ID selects the LUT and BA link banks. */
++	writel((readl(mac + 0x1c) & ~3U) | band, mac + 0x1c);
+ 	tx->irq_mask = readl(common + TG1_COMMON_IRQ_MASK);
+-	writel(TG1_MAC_TX_COMPLETE, common + TG1_COMMON_IRQ_ACK);
+-	writel(~TG1_MAC_TX_COMPLETE, common + TG1_COMMON_IRQ_MASK);
++	writel(complete, common + TG1_COMMON_IRQ_ACK);
++	writel(~complete, common + TG1_COMMON_IRQ_MASK);
+ 	tx->paused = false;
+ 	tx->active = true;
+ 	enable_irq(tx->irq);
+-	dev_info(wifi->dev, "Native TX BA ring %pad read %#x IRQ %d\n", &tx->ba_dma,
++	dev_info(wifi->dev, "Native TX link %u BA ring %pad read %#x IRQ %d\n", band, &tx->ba_dma[band],
+ 		 tx->ba_read, tx->irq);
+ 	return 0;
+ }
+@@ -1230,6 +1239,7 @@
+ 	struct tg1_msdu_ring *ring;
+ 	struct tg1_msdu_slot *slot;
+ 	unsigned int index, len = skb->len + TG1_MSDU_HEADROOM;
++	u32 cell_config = (TG1_MSDU_LINK0 << tx->band) | (TG1_MSDU_ORDER << 16);
+ 	dma_addr_t address;
+ 	void *data;
+ 	int ret = -ENOMEM;
+@@ -1258,7 +1268,7 @@
+ 		writel(0, ring->cell + 16);
+ 		writel(0, ring->cell + 20);
+ 		writel(0, ring->cell + 24);
+-		writel(TG1_MSDU_LINK0 | (TG1_MSDU_ORDER << 16), ring->cell + 8);
++		writel(cell_config, ring->cell + 8);
+ 		tx->peers[peer] = ring;
+ 	}
+ 
+@@ -1292,7 +1302,7 @@
+ 	ring->bytes += skb->len;
+ 	tx->submitted++;
+ 	dma_wmb();
+-	writel(TG1_MSDU_LINK0 | (TG1_MSDU_ORDER << 16) | ring->producer, ring->cell + 8);
++	writel(cell_config | ring->producer, ring->cell + 8);
+ 	if (tx->submitted == 1) {
+ 		u32 bus_cell = TG1_DDR_BUS + wifi->tx_table_addr - TG1_DDR_WCPU +
+ 			       user * TG1_TX_TID_COUNT * TG1_TX_TABLE_CELL_SIZE;
+@@ -1307,7 +1317,7 @@
+ 			 bus_cell, words[0], words[1], words[2], words[3], words[4], words[5],
+ 			 words[6], words[7], lower_32_bits(ring->dma),
+ 			 lower_32_bits(ring->dma + TG1_MSDU_SLOTS * sizeof(__le32)),
+-			 (u32)(TG1_MSDU_LINK0 | (TG1_MSDU_ORDER << 16) | ring->producer),
++			 (u32)(cell_config | ring->producer),
+ 			 index, le32_to_cpu(ring->entries[index]),
+ 			 le32_to_cpu(ring->entries[index + TG1_MSDU_SLOTS]));
+ 	}
