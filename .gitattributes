@@ -3,3 +3,4 @@
 port/stage6c_wifi/*.patch whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab
 port/stage6d_wifi/*.patch whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab
 port/stage6e_wifi/*.patch whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab
+port/stage6f_wifi/*.patch whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab

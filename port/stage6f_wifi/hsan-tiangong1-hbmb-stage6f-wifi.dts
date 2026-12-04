@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include "hsan-tiangong1-hbmb-stage6b-wifi.dts"
+
+&{/wifi@20000000} {
+	interrupts = <GIC_SPI 101 IRQ_TYPE_LEVEL_HIGH>,
+		     <GIC_SPI 102 IRQ_TYPE_LEVEL_HIGH>,
+		     <GIC_SPI 75 IRQ_TYPE_LEVEL_HIGH>,
+		     <GIC_SPI 72 IRQ_TYPE_LEVEL_HIGH>,
+		     <GIC_SPI 73 IRQ_TYPE_LEVEL_HIGH>;
+	interrupt-names = "mailbox-rx", "mailbox-ack", "mac-tx-ba", "mac-rx-0", "mac-rx-1";
+};

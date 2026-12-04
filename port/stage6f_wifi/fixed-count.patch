@@ -1,0 +1,90 @@
+--- a/drivers/net/wireless/hisilicon/hsan-wifi/boot.c
++++ b/drivers/net/wireless/hisilicon/hsan-wifi/boot.c
+@@ -90,6 +90,7 @@
+ #define TG1_CFG_EQUIPMENT	257
+ #define TG1_CFG_CHANNEL		292
+ #define TG1_CFG_BEACON		295
++#define TG1_CFG_TX_AGG_COUNT	475
+ #define TG1_CFG_MGMT_TX_STATUS	499
+ #define TG1_CFG_PEER_TX_STATUS	511
+ #define TG1_CFG_STA_NSS		524
+@@ -262,6 +263,7 @@
+ 	void *data;
+ 	dma_addr_t dma;
+ 	u16 len;
++	u16 queued_ms;
+ };
+ 
+ struct tg1_msdu_ring {
+@@ -298,6 +300,7 @@
+ 	bool paused;
+ 	bool generic_notify;
+ 	bool rx_ba_only;
++	bool fixed_ampdu_count;
+ 	u32 irqs;
+ 	u64 reports;
+ 	u64 bad_reports;
+@@ -1120,10 +1123,12 @@
+ 	u8 *table = wifi->tx_sched_table;
+ 	u8 *tid = table + 2224 + 64 * user;
+ 	u16 pending = ring->pending - ring->unpublished;
+-
+-	WRITE_ONCE(*(__le16 *)table, cpu_to_le16(jiffies_to_msecs(jiffies)));
++	u16 head = ring->reclaimed & (TG1_TX_QUEUE_LIMIT - 1);
++	u16 now = jiffies_to_msecs(jiffies);
++
++	WRITE_ONCE(*(__le16 *)table, cpu_to_le16(now));
+ 	if (pending)
+-		WRITE_ONCE(*(__le16 *)(tid + 16), cpu_to_le16(jiffies_to_msecs(jiffies)));
++		WRITE_ONCE(*(__le16 *)(tid + 16), cpu_to_le16(ring->band ? ring->slots[head].queued_ms : now));
+ 	WRITE_ONCE(*(__le16 *)tid, cpu_to_le16(pending));
+ 	WRITE_ONCE(*(__le32 *)(tid + 32), cpu_to_le32(ring->bytes - ring->unpublished_bytes));
+ 	WRITE_ONCE(table[16 + user], pending ? BIT(0) : 0);
+@@ -1443,6 +1448,7 @@
+ 	slot->dma = address;
+ 	slot->data = data;
+ 	slot->len = skb->len;
++	slot->queued_ms = jiffies_to_msecs(jiffies);
+ 	spin_lock_bh(&wifi->data_tx_queue.lock);
+ 	wifi->native_pending++;
+ 	spin_unlock_bh(&wifi->data_tx_queue.lock);
+@@ -3114,11 +3120,19 @@
+ {
+ 	u8 message[TG1_HCC_HEADER + 8] = { [1] = 1, [3] = TG1_AP_VAP,
+ 		[4] = sizeof(message), [6] = TG1_HCC_TID_AGG };
++	int err;
+ 
+ 	message[13] = tid;
+ 	put_unaligned_le16(window, message + 14);
+ 	put_unaligned_le16(sta->id, message + 16);
+-	return tg1_send_sync(wifi, message, sizeof(message));
++	err = tg1_send_sync(wifi, message, sizeof(message));
++	if (!err && wifi->native_tx.fixed_ampdu_count) {
++		u8 count[4] = { 1, 0 };
++
++		put_unaligned_le16(min_t(u16, window, 64), count + 2);
++		err = tg1_configure_vap(wifi, TG1_AP_VAP, TG1_CFG_TX_AGG_COUNT, count, sizeof(count));
++	}
++	return err;
+ }
+ 
+ static void tg1_tx_maybe_addba(struct tg1_wifi *wifi, struct tg1_station *sta)
+@@ -3179,7 +3193,7 @@
+ 		struct tg1_rx_ba *ba = NULL;
+ 		u16 ssn = IEEE80211_SEQ_TO_SN(get_unaligned_le16(body + 7));
+ 
+-		if (param & IEEE80211_ADDBA_PARAM_POLICY_MASK)
++		if (wifi->data_rx.irq_driven && (param & IEEE80211_ADDBA_PARAM_POLICY_MASK))
+ 			ba = kzalloc(sizeof(*ba), GFP_KERNEL);
+ 		status = ba ? WLAN_STATUS_SUCCESS : WLAN_STATUS_REQUEST_DECLINED;
+ 		if (ba) {
+@@ -4192,6 +4206,9 @@
+ 	} else if (sysfs_streq(buf, "rx-ba-only") && !wifi->ap_vap) {
+ 		wifi->native_tx.rx_ba_only = true;
+ 		err = 0;
++	} else if (sysfs_streq(buf, "fixed-ampdu-count") && !wifi->ap_vap) {
++		wifi->native_tx.fixed_ampdu_count = true;
++		err = 0;
+ 	} else if (sysfs_streq(buf, "pause-native-tx") && wifi->native_tx.active) {
+ 		wifi->native_tx.paused = true;
+ 		err = tg1_native_schedule(wifi, false);

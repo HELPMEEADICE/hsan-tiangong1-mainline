@@ -14,6 +14,9 @@ Stage 6d 在实机确认 TX 环游标 bit 15 为绕回相位，并完成原厂 W
 
 Stage 6e 修正 WCPU 链路 peer 索引与双频硬件链路映射，发布镜像默认采用原生 MAC TX。原版 hostapd 2.12 在 2.4 GHz HE20 和 5 GHz HE80 均通过双向各 50 MiB TCP 与 SHA-256 校验，DMA 提交与回收计数一致，TX 超时为零。
 
+Stage 6f 在 5 GHz HE80 加入 STA 能力同步、RX A-MPDU、NAPI/GRO 和原生 TX 批量提交。AX211 双向各 100 MiB 实测上行 128.129 Mb/s、下行 22.435 Mb/s，SHA-256 一致。TX ADDBA 可以建立会话，硬件多帧 TX 聚合与下行百兆仍待验证。已验收镜像仍为 Stage 6e。
+
+- [Stage 6f 5 GHz 性能、ADDBA 对照与复测](docs/stage6f-wifi.md)
 - [Stage 6e 原生 MAC TX 根因、构建与双频验收](docs/stage6e-wifi.md)
 - [Stage 6d TX 环、DMA 与 MAC 寄存器差分](docs/stage6d-wifi.md)
 - [Stage 6c 原厂与主线 TX 实机对照](docs/stage6c-wifi.md)
