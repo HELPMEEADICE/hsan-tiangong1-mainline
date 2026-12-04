@@ -16,6 +16,9 @@ Stage 6e 修正 WCPU 链路 peer 索引与双频硬件链路映射，发布镜�
 
 Stage 6f 在 5 GHz HE80 加入 STA 能力同步、RX A-MPDU、NAPI/GRO 和原生 TX 批量提交。AX211 双向各 100 MiB 实测上行 128.129 Mb/s、下行 22.435 Mb/s，SHA-256 一致。TX ADDBA 可以建立会话，硬件多帧 TX 聚合与下行百兆仍待验证。已验收镜像仍为 Stage 6e。
 
+Stage 6g 在原厂 5.10 纯 RAM 环境验证了 5 GHz HE80 ↔ 千兆 LAN 双向 IFC 硬件转发，实测 174.211 / 307.370 Mb/s。主线 6.18.65 的可选 WID 2007 诊断将 5 GHz CPU 模式下行从 12.274 Mb/s 提高到 247.452–279.620 Mb/s。主线硬件卸载推进到 IFC 只读预检。
+
+- [Stage 6g 原厂 WOE 对照、WID 2007 与主线 IFC 预检](docs/stage6g-hw-offload.md)
 - [Stage 6f 5 GHz 性能、ADDBA 对照与复测](docs/stage6f-wifi.md)
 - [Stage 6e 原生 MAC TX 根因、构建与双频验收](docs/stage6e-wifi.md)
 - [Stage 6d TX 环、DMA 与 MAC 寄存器差分](docs/stage6d-wifi.md)

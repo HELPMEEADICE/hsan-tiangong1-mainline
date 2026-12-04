@@ -1,0 +1,65 @@
+--- a/boot.c
++++ b/boot.c
+@@ -101,6 +101,7 @@
+ #define TG1_CFG_STA_INFO	2001
+ #define TG1_CFG_STA_STATE	2002
+ #define TG1_CFG_STA_RATES	2005
++#define TG1_CFG_STA_CAPS	2007
+ #define TG1_CFG_STA_TX_DEPTH	2003
+ #define TG1_PROTOCOL_11A	0
+ #define TG1_PROTOCOL_11G	4
+@@ -298,6 +299,7 @@
+ 	bool paused;
+ 	bool generic_notify;
+ 	bool rx_ba_only;
++	bool replay_sta_caps;
+ 	u32 irqs;
+ 	u64 reports;
+ 	u64 bad_reports;
+@@ -2858,6 +2860,20 @@
+ 	return tg1_configure_vap(wifi, TG1_AP_VAP, TG1_CFG_STA_RATES, rates, TG1_STA_RATE_LEN);
+ }
+ 
++static int tg1_replay_sta_caps(struct tg1_wifi *wifi, u16 id)
++{
++	/* Reference single-link AX211 HE80 capture. Byte 23 is ignored by WCPU. */
++	u8 caps[24] = { 0x03, 0x54, 0x00, 0x0a };
++	int err;
++
++	put_unaligned_le16(id, caps + 16);
++	err = tg1_configure_vap(wifi, TG1_AP_VAP, TG1_CFG_STA_CAPS, caps, sizeof(caps));
++	if (!err)
++		dev_info(wifi->dev, "WID 2007 replay submitted for peer %u\n", id);
++
++	return err;
++}
++
+ static int tg1_native_register_sta(struct tg1_wifi *wifi, u16 id, const u8 *rates)
+ {
+ 	struct tg1_native_tx *tx = &wifi->native_tx;
+@@ -2949,7 +2965,14 @@
+ 	mutex_lock(&wifi->state_lock);
+ 	err = tg1_send_sync(wifi, frame, sizeof(frame));
+ 	if (!err) {
+-		err = tg1_sync_sta_rates(wifi, rates);
++		if (wifi->native_tx.replay_sta_caps && rates[2] &&
++		    wifi->ap_chandef.chan->band == NL80211_BAND_5GHZ &&
++		    wifi->ap_chandef.width == NL80211_CHAN_WIDTH_80 &&
++		    get_unaligned_le16(rates + 21) == 0xfffa &&
++		    get_unaligned_le16(rates + 23) == 0xfffa)
++			err = tg1_replay_sta_caps(wifi, id);
++		if (!err)
++			err = tg1_sync_sta_rates(wifi, rates);
+ 		if (!err)
+ 			err = tg1_configure_vap(wifi, TG1_AP_VAP, TG1_CFG_STA_STATE, state, sizeof(state));
+ 		if (!err && wifi->native_tx.active)
+@@ -4192,6 +4215,9 @@
+ 	} else if (sysfs_streq(buf, "rx-ba-only") && !wifi->ap_vap) {
+ 		wifi->native_tx.rx_ba_only = true;
+ 		err = 0;
++	} else if (sysfs_streq(buf, "replay-sta-caps-2007") && !wifi->ap_vap) {
++		wifi->native_tx.replay_sta_caps = true;
++		err = 0;
+ 	} else if (sysfs_streq(buf, "pause-native-tx") && wifi->native_tx.active) {
+ 		wifi->native_tx.paused = true;
+ 		err = tg1_native_schedule(wifi, false);
