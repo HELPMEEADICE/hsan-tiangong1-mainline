@@ -1,0 +1,67 @@
+--- a/drivers/net/wireless/hisilicon/hsan-wifi/boot.c
++++ b/drivers/net/wireless/hisilicon/hsan-wifi/boot.c
+@@ -3372,7 +3372,8 @@
+ }
+ 
+ static int tg1_ba_send_addba(struct tg1_wifi *wifi, struct tg1_station *sta, u8 action,
+-			    u8 dialog, u8 tid, u16 window, u16 ssn, u16 status)
++			    u8 dialog, u8 tid, u16 window, u16 ssn, u16 status,
++			    bool rx_amsdu)
+ {
+ 	enum { header_len = 24, mpdu_len = 33, offset = TG1_HCC_HEADER + TG1_TX_METADATA };
+ 	u8 message[offset + mpdu_len + 32] = { [1] = 1, [3] = TG1_AP_VAP,
+@@ -3411,6 +3412,8 @@
+ 		put_unaligned_le16(ssn << 4, body + 7);
+ 		context[20] = dialog;
+ 	} else {
++		if (rx_amsdu)
++			parameters |= IEEE80211_ADDBA_PARAM_AMSDU_MASK;
+ 		put_unaligned_le16(status, body + 3);
+ 		put_unaligned_le16(parameters, body + 5);
+ 		put_unaligned_le16(status, context + 8);
+@@ -3507,7 +3510,8 @@
+ 	sta->tx_ba_dialog = wifi->ba_dialog;
+ 	sta->tx_ba_attempts++;
+ 	sta->tx_ba_retry = jiffies + msecs_to_jiffies(TG1_BA_RETRY_MS);
+-	if (tg1_ba_send_addba(wifi, sta, WLAN_ACTION_ADDBA_REQ, sta->tx_ba_dialog, 0, window, 0, 0)) {
++	if (tg1_ba_send_addba(wifi, sta, WLAN_ACTION_ADDBA_REQ, sta->tx_ba_dialog, 0,
++			      window, 0, 0, false)) {
+ 		dev_warn_ratelimited(wifi->dev, "TX ADDBA request failed for %pM\n", sta->address);
+ 		return false;
+ 	}
+@@ -3577,6 +3581,8 @@
+ 	if (body[1] == WLAN_ACTION_ADDBA_REQ) {
+ 		struct tg1_rx_ba *ba = NULL;
+ 		u16 ssn = IEEE80211_SEQ_TO_SN(get_unaligned_le16(body + 7));
++		bool amsdu_requested = param & IEEE80211_ADDBA_PARAM_AMSDU_MASK;
++		bool amsdu_accepted;
+ 
+ 		status = WLAN_STATUS_REQUEST_DECLINED;
+ 		if (param & IEEE80211_ADDBA_PARAM_POLICY_MASK) {
+@@ -3594,7 +3600,12 @@
+ 			ba->window = window;
+ 			tg1_replace_rx_ba(wifi, sta, tid, ba);
+ 		}
+-		if (tg1_ba_send_addba(wifi, sta, WLAN_ACTION_ADDBA_RESP, body[2], tid, window, ssn, status)) {
++		amsdu_accepted = status == WLAN_STATUS_SUCCESS && amsdu_requested &&
++			wifi->woe_selected && !tid && sta->rates[2] && sta->rates[10] &&
++			wifi->ap_chandef.chan && wifi->ap_chandef.chan->band == NL80211_BAND_5GHZ &&
++			wifi->ap_chandef.width == NL80211_CHAN_WIDTH_80;
++		if (tg1_ba_send_addba(wifi, sta, WLAN_ACTION_ADDBA_RESP, body[2], tid,
++				      window, ssn, status, amsdu_accepted)) {
+ 			if (ba)
+ 				tg1_replace_rx_ba(wifi, sta, tid, NULL);
+ 			else if (wifi->woe_selected && status == WLAN_STATUS_SUCCESS &&
+@@ -3603,8 +3614,10 @@
+ 			return;
+ 		}
+ 		dev_info(wifi->dev,
+-			 "RX ADDBA peer %u TID %u SSN %u window %u status %u requested %u parameter %#x HE %u\n",
+-			 sta->id, tid, ssn, window, status, requested, param, !!sta->rates[2]);
++			 "RX ADDBA peer %u TID %u SSN %u window %u status %u requested %u parameter %#x HE %u "
++			 "amsdu_requested=%u amsdu_accepted=%u\n",
++			 sta->id, tid, ssn, window, status, requested, param, !!sta->rates[2],
++			 amsdu_requested, amsdu_accepted);
+ 		return;
+ 	}
+ 	if (tid || !sta->tx_ba_dialog || body[2] != sta->tx_ba_dialog || sta->tx_ba_window)

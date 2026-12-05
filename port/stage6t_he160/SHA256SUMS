@@ -1,0 +1,4 @@
+ba0890495fff3fc097544953a2db13b133fb9125fda6e4e36f8c04ef45b1c365  build-radar-rx.py
+84859feefc0c6511f023214fc61ffc4acbb3f814c7b4d0d993d9036e1d662a8a  kernel-patches/hcc-radar-rx.patch
+3480d27bae88cc6d7a38375aaa0187713869e7567a5b207c0e25a7260c4e4660  qualify-radar-rx.py
+79bac9d2b5a32de0bd2e225c03acbc53636921c139c2142d2779d417abaf3d9b  qualify-regression.py

@@ -1,0 +1,4 @@
+a7d841d448f77704159fccaaea573f40b7c1fb1bfd5a0e834f284bfcc38308c6  audit/inherited.py
+1cff89a497af3893a03c1fb91ecc5b70e33f85251e3af59db8bddff87f3d94e1  audit/monitor-capability.py
+40ba9204af52e4ce02679a85f7b2c7229ec23dfed73e5af5d2e12d5515c5492a  audit/seal.py
+b5a7142e7f966ac869adaaef3332bffd0ffbd51932ece8c54dee5fc6c328bd74  qualify-regression.py

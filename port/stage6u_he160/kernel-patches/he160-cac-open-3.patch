@@ -1,0 +1,1499 @@
+diff --git a/drivers/net/wireless/hisilicon/hsan-wifi/boot.c b/drivers/net/wireless/hisilicon/hsan-wifi/boot.c
+--- a/drivers/net/wireless/hisilicon/hsan-wifi/boot.c
++++ b/drivers/net/wireless/hisilicon/hsan-wifi/boot.c
+@@ -82,7 +82,26 @@
+ #define TG1_HCC_SCAN_BSS	16
+ #define TG1_HCC_SCAN_DONE	17
+ #define TG1_HCC_RADAR_DETECTED	26
++#define TG1_HCC_CHANNEL_SYNC	27
+ #define TG1_RADAR_EVENT_LEN	8
++#define TG1_BAND1_TX_GATE	0x63020
++#define TG1_BAND1_TX_SUSPEND	BIT(22)
++#define TG1_BAND1_TX_STATUS	0x63568
++#define TG1_BAND1_TX_IDLE	BIT(4)
++#define TG1_BAND1_DFS_STATUS	0x66140
++#define TG1_BAND1_DFS_ACTIVE	BIT(1)
++#define TG1_PHY_DFS_ENABLE	0xc53dc
++#define TG1_PHY_DFS_IRQ_MASK	0xc7024
++#define TG1_PHY_DFS_IRQ_STATUS	0xc7144
++#define TG1_PHY_DFS_BIT		BIT(0)
++#define TG1_PHY_WIDTH_CFG	0xc381c
++#define TG1_PHY_WIDTH_160_MASK	(GENMASK(12, 8) | GENMASK(20, 16) | GENMASK(28, 24))
++#define TG1_PHY_WIDTH_160_CFG	0x0b0a0400
++#define TG1_PHY_FREQ_CFG	0xc5080
++#define TG1_PHY_FREQ_MASK	GENMASK(25, 8)
++#define TG1_PHY_FREQ_5250	0x7cd5
++#define TG1_WATCHDOG_BASE	0x10128000
++#define TG1_WATCHDOG_TOP_15	0xf
+ #define TG1_CFG_STA_ADDRESS	0
+ #define TG1_CFG_BSS_TYPE	4
+ #define TG1_CFG_SSID		5
+@@ -100,6 +119,7 @@
+ #define TG1_CFG_BEACON		295
+ #define TG1_CFG_MGMT_TX_STATUS	499
+ #define TG1_CFG_PEER_TX_STATUS	511
++#define TG1_CFG_DFS_REGION	503
+ #define TG1_CFG_STA_NSS		524
+ #define TG1_CFG_EDCA_CWMIN	41
+ #define TG1_CFG_BEACON_RATE	657
+@@ -111,6 +131,12 @@
+ #define TG1_CFG_STA_STATE	2002
+ #define TG1_CFG_STA_RATES	2005
+ #define TG1_CFG_STA_CAPS	2007
++#define TG1_CFG_STA_RATE_SAMPLE	489
++#define TG1_STA_RATE_SAMPLE_LEN	84
++#define TG1_CFG_REGDOMAIN	247
++#define TG1_CFG_DFS_CAC		2023
++#define TG1_CFG_CALIBRATION_MODE 2024
++#define TG1_DFS_REGION_CN	5
+ #define TG1_CFG_TX_QUEUE_EMPTY	0x13de
+ #define TG1_CFG_STA_TX_DEPTH	2003
+ #define TG1_PROTOCOL_11A	0
+@@ -143,6 +169,8 @@
+ #define TG1_BEACON_RSN_LEN	64
+ #define TG1_BEACON_MAX_LEN	856
+ #define TG1_BEACON_TEST_LEN	192
++#define TG1_AP_VAP_BEACON_FAILED 0x5d4
++#define TG1_AP_VAP_BEACON_SENT	0x5d8
+ #define TG1_RPU_BASE		0x56000
+ #define TG1_MAC_BAND_STRIDE	0x10000
+ #define TG1_RPU_BUFFER_LENGTH	92
+@@ -364,6 +392,7 @@
+ 	void __iomem *ddr;
+ 	void __iomem *ddr_acp;
+ 	void __iomem *peri;
++	void __iomem *radar_watchdog;
+ 	void __iomem *host_irq;
+ 	void __iomem *chip_id;
+ 	void __iomem *chip_config;
+@@ -393,6 +422,11 @@
+ 	struct completion data_done;
+ 	struct completion factory_done;
+ 	struct completion scan_done;
++	struct completion sta_rate_done;
++	spinlock_t sta_rate_lock;
++	u16 sta_rate_peer;
++	u8 sta_rate_mcs[2];
++	u32 sta_rate_kbps[2];
+ 	u32 heartbeat_count;
+ 	u32 scan_bss;
+ 	u32 mgmt_status;
+@@ -422,8 +456,26 @@
+ 	struct wiphy *wiphy;
+ 	struct wireless_dev wdev;
+ 	struct wiphy_work scan_work;
++	/* The wiphy mutex and state_lock serialize tuning, CAC and AP startup. */
++	struct wiphy_hrtimer_work cac_work;
++	struct wiphy_work dfs_reg_work;
++	struct cfg80211_chan_def dfs_chandef;
++	ktime_t cac_listen_start;
++	u32 cac_time_ms;
++	bool dfs_vap;
++	bool dfs_cn;
++	bool cac_started;
++	bool cac_complete;
+ 	struct wiphy_work mgmt_report_work;
+ 	struct wiphy_work ba_work;
++	struct wiphy_work radar_work;
++	spinlock_t radar_lock;
++	bool radar_armed;
++	bool radar_pending;
++	u32 cac_beacon_sent;
++	u32 cac_beacon_failed;
++	u32 cac_ba_producer;
++	u64 cac_host_data_sent;
+ 	struct sk_buff_head ba_actions;
+ 	u32 woe_ba_generation;
+ 	u16 woe_ba_peer;
+@@ -463,7 +515,7 @@
+ 	struct cfg80211_chan_def ap_chandef;
+ 	struct ieee80211_supported_band bands[2];
+ 	struct ieee80211_channel channels_2g[11];
+-	struct ieee80211_channel channels_5g[8];
++	struct ieee80211_channel channels_5g[12];
+ 	struct tg1_station stations[TG1_MAX_STATIONS];
+ 	u8 beacon[284];
+ 	int irq_rx;
+@@ -633,19 +685,151 @@
+ 	spin_unlock(&query->lock);
+ }
+ 
++static int tg1_radar_watchdog_ready(struct tg1_wifi *wifi)
++{
++	u32 control = readl(wifi->radar_watchdog);
++	u32 top = readl(wifi->radar_watchdog + 4);
++	u32 count = readl(wifi->radar_watchdog + 8);
++
++	if (!(control & BIT(0)) || top != TG1_WATCHDOG_TOP_15 || !count || count > BIT(31)) {
++		dev_err_ratelimited(wifi->dev, "DFS watchdog gate CR=%#x TORR=%#x CCVR=%#x\n",
++				    control, top, count);
++		return -EAGAIN;
++	}
++	return 0;
++}
++
++static bool tg1_radar_pending(struct tg1_wifi *wifi)
++{
++	return READ_ONCE(wifi->radar_pending);
++}
++
++static int tg1_radar_arm(struct tg1_wifi *wifi)
++{
++	int err = 0;
++
++	spin_lock_bh(&wifi->radar_lock);
++	if (wifi->radar_pending)
++		err = -EBUSY;
++	else
++		WRITE_ONCE(wifi->radar_armed, true);
++	spin_unlock_bh(&wifi->radar_lock);
++	return err;
++}
++
++static void tg1_radar_disarm(struct tg1_wifi *wifi)
++{
++	spin_lock_bh(&wifi->radar_lock);
++	WRITE_ONCE(wifi->radar_armed, false);
++	spin_unlock_bh(&wifi->radar_lock);
++}
++
++static bool tg1_radar_finish_cac(struct tg1_wifi *wifi,
++				const struct cfg80211_chan_def *chandef)
++{
++	bool finished;
++
++	spin_lock_bh(&wifi->radar_lock);
++	finished = wifi->radar_armed && !wifi->radar_pending;
++	if (finished)
++		cfg80211_cac_event(wifi->wdev.netdev, chandef, NL80211_RADAR_CAC_FINISHED,
++				   GFP_ATOMIC, 0);
++	spin_unlock_bh(&wifi->radar_lock);
++	return finished;
++}
++
++static bool tg1_radar_start_ap(struct tg1_wifi *wifi, struct net_device *netdev)
++{
++	bool started;
++
++	spin_lock_bh(&wifi->radar_lock);
++	started = wifi->radar_armed && !wifi->radar_pending;
++	if (started) {
++		smp_store_release(&wifi->ap_vap, true);
++		netif_carrier_on(netdev);
++		netif_wake_queue(netdev);
++	}
++	spin_unlock_bh(&wifi->radar_lock);
++	return started;
++}
++
++static bool tg1_radar_detector_matches(struct tg1_wifi *wifi)
++{
++	return (readl(wifi->peri + TG1_BAND1_DFS_STATUS) & TG1_BAND1_DFS_ACTIVE) &&
++	       (readl(wifi->peri + TG1_PHY_WIDTH_CFG) & TG1_PHY_WIDTH_160_MASK) ==
++			TG1_PHY_WIDTH_160_CFG &&
++	       FIELD_GET(TG1_PHY_FREQ_MASK, readl(wifi->peri + TG1_PHY_FREQ_CFG)) ==
++			TG1_PHY_FREQ_5250 &&
++	       (readl(wifi->peri + TG1_PHY_DFS_ENABLE) & TG1_PHY_DFS_BIT) &&
++	       !(readl(wifi->peri + TG1_PHY_DFS_IRQ_MASK) & TG1_PHY_DFS_BIT);
++}
++
++static int tg1_radar_detector_ready(struct tg1_wifi *wifi)
++{
++	bool matched;
++	int err;
++
++	err = tg1_radar_watchdog_ready(wifi);
++	if (err)
++		return err;
++	err = read_poll_timeout(tg1_radar_detector_matches, matched,
++				matched || tg1_radar_pending(wifi), 1000, 1000000,
++				false, wifi);
++	dev_info(wifi->dev,
++		 "DFS 5180/5250 160 MHz PHY: dfs=%#x width=%#x center=%#x enable=%#x mask=%#x irq=%#x\n",
++		 readl(wifi->peri + TG1_BAND1_DFS_STATUS), readl(wifi->peri + TG1_PHY_WIDTH_CFG),
++		 readl(wifi->peri + TG1_PHY_FREQ_CFG), readl(wifi->peri + TG1_PHY_DFS_ENABLE),
++		 readl(wifi->peri + TG1_PHY_DFS_IRQ_MASK), readl(wifi->peri + TG1_PHY_DFS_IRQ_STATUS));
++	if (tg1_radar_pending(wifi))
++		return -EBUSY;
++	return err;
++}
++
++static int tg1_radar_suspend_tx(struct tg1_wifi *wifi)
++{
++	void __iomem *gate = wifi->peri + TG1_BAND1_TX_GATE;
++	u32 value = readl(gate);
++
++	if (value == U32_MAX)
++		return -EIO;
++	writel(value | TG1_BAND1_TX_SUSPEND, gate);
++	value = readl(gate);
++	return value != U32_MAX && (value & TG1_BAND1_TX_SUSPEND) ? 0 : -EIO;
++}
++
+ static int tg1_hmac_dfs_radar_detect_event(struct tg1_wifi *wifi, u8 vap,
+ 					 const u8 *data, size_t len, bool selftest)
+ {
++	bool latched = false;
++	int err = 0;
++
+ 	if (len != TG1_RADAR_EVENT_LEN)
+ 		return -EMSGSIZE;
+ 	if (vap != TG1_AP_VAP)
+ 		return -ENOENT;
+-
+-	/* DFS AP operation remains blocked until WCPU can guarantee silent CAC. */
++	/* A detection may identify any occupied 20 MHz segment. */
++	if (data[4] < 36 || data[4] > 64 || data[4] % 4 || data[5] > 14)
++		return -EINVAL;
++
++	spin_lock_bh(&wifi->radar_lock);
++	if (wifi->radar_armed && !wifi->radar_pending) {
++		WRITE_ONCE(wifi->radar_pending, true);
++		netif_stop_queue(wifi->wdev.netdev);
++		netif_carrier_off(wifi->wdev.netdev);
++		/* This runs in the threaded mailbox handler before any wiphy work. */
++		err = tg1_radar_watchdog_ready(wifi);
++		if (!err)
++			err = tg1_radar_suspend_tx(wifi);
++		wiphy_work_queue(wifi->wiphy, &wifi->radar_work);
++		latched = true;
++	}
++	spin_unlock_bh(&wifi->radar_lock);
+ 	dev_info_ratelimited(wifi->dev,
+-			     "hmac_dfs_radar_detect_event: HCC 1/26 %s VAP %u class %u channel %u width %u chain %u: no DFS session\n",
++			     "hmac_dfs_radar_detect_event: HCC 1/26 %s VAP %u class %u channel %u width %u chain %u: %s\n",
+ 			     selftest ? "selftest" : "WCPU", vap, data[0], data[4],
+-			     data[5], data[7]);
++			     data[5], data[7], latched ? "DFS TX stop latched" : "no DFS session or already pending");
++	if (err)
++		dev_err_ratelimited(wifi->dev, "DFS immediate Band 1 TX gate failed: %d\n", err);
+ 	return 0;
+ }
+ 
+@@ -716,6 +900,23 @@
+ 	    get_unaligned_le16(frame + 24) == READ_ONCE(wifi->factory_id)) {
+ 		wifi->factory_status = get_unaligned_le32(frame + 28);
+ 		complete(&wifi->factory_done);
++	}
++	if (type == TG1_HCC_INIT_RSP && id == TG1_HCC_CONFIG_RSP && frame[3] == TG1_AP_VAP &&
++	    len >= 24 + TG1_STA_RATE_SAMPLE_LEN &&
++	    get_unaligned_le16(frame + 20) == TG1_CFG_STA_RATE_SAMPLE &&
++	    get_unaligned_le16(frame + 22) == TG1_STA_RATE_SAMPLE_LEN) {
++		const u8 *sample = frame + 24;
++
++		spin_lock_bh(&wifi->sta_rate_lock);
++		if (wifi->sta_rate_peer && get_unaligned_le16(sample + 2) == wifi->sta_rate_peer) {
++			wifi->sta_rate_mcs[0] = sample[18];
++			wifi->sta_rate_mcs[1] = sample[19];
++			wifi->sta_rate_kbps[0] = get_unaligned_le32(sample + 20);
++			wifi->sta_rate_kbps[1] = get_unaligned_le32(sample + 36);
++			wifi->sta_rate_peer = 0;
++			complete(&wifi->sta_rate_done);
++		}
++		spin_unlock_bh(&wifi->sta_rate_lock);
+ 	}
+ 	if (type == TG1_HCC_INIT_RSP && id == TG1_HCC_CONFIG_RSP &&
+ 	    frame[3] == TG1_AP_VAP && len >= 24)
+@@ -931,9 +1132,51 @@
+ 
+ static int tg1_send_sync(struct tg1_wifi *wifi, const u8 *frame, size_t len);
+ 
++static u32 tg1_firmware_ap_vap_address(struct tg1_wifi *wifi)
++{
++	const u32 chip = 0x61628;
++	u32 address = readl(wifi->tcm + chip + 4 * (TG1_AP_VAP + 506));
++
++	return address ? address + readw(wifi->tcm + chip + 2610) : 0;
++}
++
++static int tg1_radar_tx_snapshot(struct tg1_wifi *wifi, bool start)
++{
++	u32 address = tg1_firmware_ap_vap_address(wifi);
++	void __iomem *vap;
++	u32 sent, failed, ba_producer;
++	u64 host_data;
++
++	if (!address)
++		return -ENODATA;
++	vap = tg1_fw_memory(wifi, address, TG1_AP_VAP_BEACON_SENT + sizeof(u32));
++	if (!vap)
++		return -EFAULT;
++	failed = readl(vap + TG1_AP_VAP_BEACON_FAILED);
++	sent = readl(vap + TG1_AP_VAP_BEACON_SENT);
++	/* Band 1 data BA completions advance this MAC ring producer. */
++	ba_producer = readl(wifi->peri + TG1_MAC_LUT_BASE + TG1_BA_WRITE + sizeof(u32));
++	if (ba_producer == U32_MAX)
++		return -EIO;
++	spin_lock_bh(&wifi->data_tx_queue.lock);
++	host_data = wifi->data_tx_ok;
++	spin_unlock_bh(&wifi->data_tx_queue.lock);
++	dev_info(wifi->dev,
++		 "DFS CAC TX window %s: beacon_sent=%u beacon_failed=%u ba_producer=%#x host_data_tx_ok=%llu\n",
++		 start ? "start" : "end", sent, failed, ba_producer, host_data);
++	if (start) {
++		wifi->cac_beacon_sent = sent;
++		wifi->cac_beacon_failed = failed;
++		wifi->cac_ba_producer = ba_producer;
++		wifi->cac_host_data_sent = host_data;
++		return 0;
++	}
++	return sent == wifi->cac_beacon_sent && failed == wifi->cac_beacon_failed &&
++	       ba_producer == wifi->cac_ba_producer && host_data == wifi->cac_host_data_sent ? 0 : -EIO;
++}
++
+ static int tg1_beacon_snapshot(struct tg1_wifi *wifi, bool transmit)
+ {
+-	const u32 chip = 0x61628;
+ 	const size_t header = TG1_HCC_HEADER + TG1_TX_METADATA;
+ 	const size_t fixed = offsetof(struct ieee80211_mgmt, u.beacon.variable);
+ 	void __iomem *vap, *beacon;
+@@ -943,10 +1186,9 @@
+ 	unsigned int i;
+ 	int err = 0;
+ 
+-	index = readl(wifi->tcm + chip + 4 * (TG1_AP_VAP + 506));
++	index = tg1_firmware_ap_vap_address(wifi);
+ 	if (!index)
+ 		return -ENODATA;
+-	index += readw(wifi->tcm + chip + 2610);
+ 	vap = tg1_fw_memory(wifi, index, 1500);
+ 	if (!vap)
+ 		return -EFAULT;
+@@ -955,7 +1197,7 @@
+ 	dev_info(wifi->dev, "WCPU AP VAP %#x mode %u protocol %u channel %u beacon %#x len %u\n",
+ 		 index, readb(vap + 4), readb(vap + 15), readb(vap + 16), frame, len);
+ 	dev_info(wifi->dev, "WCPU AP Beacon TX counters failed=%u sent=%u\n",
+-		 readl(vap + 0x5d4), readl(vap + 0x5d8));
++		 readl(vap + TG1_AP_VAP_BEACON_FAILED), readl(vap + TG1_AP_VAP_BEACON_SENT));
+ 	if (len < fixed || len > TG1_BEACON_MAX_LEN)
+ 		return -EBADMSG;
+ 	if (transmit && len > TG1_BEACON_TEST_LEN)
+@@ -1065,8 +1307,14 @@
+ 	/* The stock WOE callback leaves the scheduler override bit clear. */
+ 	request = BIT(0) | ((u32)tid << 1) | ((u32)peer << 5) |
+ 		  BIT(20) | (TG1_AP_VAP << 22);
++	spin_lock_bh(&wifi->radar_lock);
++	if (wifi->radar_pending) {
++		spin_unlock_bh(&wifi->radar_lock);
++		return -ENETDOWN;
++	}
+ 	writel(request, notify);
+ 	wmb();
++	spin_unlock_bh(&wifi->radar_lock);
+ 	tg1_mailbox_send(wifi, TG1_MAILBOX_TX_SCHEDULE);
+ 	return 0;
+ }
+@@ -1075,16 +1323,30 @@
+ {
+ 	struct tg1_ring *ring = &wifi->rings[0];
+ 	struct tg1_desc *desc;
++	u16 id = get_unaligned_le16(frame + 6);
++	bool ap_tx = frame[3] == TG1_AP_VAP &&
++		     (id == TG1_HCC_TX_MGMT ||
++		      (id == TG1_HCC_CONFIG_REQ && length >= 24 &&
++		       (get_unaligned_le16(frame + 20) == TG1_CFG_START_VAP ||
++		        get_unaligned_le16(frame + 20) == TG1_CFG_BEACON)));
++	int err = 0;
+ 	u32 posted;
+ 
+ 	lockdep_assert_held(&wifi->state_lock);
+ 	if (length > TG1_RING_MAX_FRAME)
+ 		return -EMSGSIZE;
++	if (ap_tx) {
++		spin_lock_bh(&wifi->radar_lock);
++		if (wifi->radar_pending) {
++			err = -ENETDOWN;
++			goto unlock_radar;
++		}
++	}
+ 	spin_lock(&wifi->hcc_tx_lock);
+ 	posted = le32_to_cpu(READ_ONCE(ring->posted));
+ 	if (posted != le32_to_cpu(READ_ONCE(ring->consumed))) {
+-		spin_unlock(&wifi->hcc_tx_lock);
+-		return -EBUSY;
++		err = -EBUSY;
++		goto unlock_hcc;
+ 	}
+ 	desc = &wifi->desc[posted % TG1_RING_SLOTS];
+ 	memcpy(wifi->tx, frame, length);
+@@ -1095,9 +1357,14 @@
+ 	desc->count = cpu_to_le32(1);
+ 	dma_wmb();
+ 	WRITE_ONCE(ring->posted, cpu_to_le32(posted + 1));
++unlock_hcc:
+ 	spin_unlock(&wifi->hcc_tx_lock);
+-	tg1_mailbox_send(wifi, TG1_MAILBOX_TX);
+-	return 0;
++unlock_radar:
++	if (ap_tx)
++		spin_unlock_bh(&wifi->radar_lock);
++	if (!err)
++		tg1_mailbox_send(wifi, TG1_MAILBOX_TX);
++	return err;
+ }
+ 
+ static int tg1_command_timeout(struct tg1_wifi *wifi)
+@@ -1224,11 +1491,15 @@
+ 	unsigned int wake = (wifi->native_tx.band || wifi->woe_selected) ?
+ 			    TG1_TX_QUEUE_WAKE : TG1_TX_QUEUE_WAKE_2G;
+ 
+-	if (wifi->data_tx_queue.qlen + wifi->native_pending + wifi->data_tx_inflight <=
+-	    wake && netif_queue_stopped(netdev) && tg1_link_active(wifi)) {
++	if (wifi->data_tx_queue.qlen + wifi->native_pending + wifi->data_tx_inflight > wake ||
++	    !netif_queue_stopped(netdev) || !tg1_link_active(wifi))
++		return;
++	spin_lock_bh(&wifi->radar_lock);
++	if (!wifi->radar_pending) {
+ 		wifi->data_tx_wakes++;
+ 		netif_wake_queue(netdev);
+ 	}
++	spin_unlock_bh(&wifi->radar_lock);
+ }
+ 
+ static void tg1_native_update_txq(struct tg1_wifi *wifi, u16 user, struct tg1_msdu_ring *ring)
+@@ -1599,7 +1870,7 @@
+ 	unsigned int i, pending_user = 0, peers = 0;
+ 	bool published = !tx->band;
+ 
+-	if (tx->paused)
++	if (tx->paused || tg1_radar_pending(wifi))
+ 		return;
+ 	spin_lock_bh(&tx->lock);
+ 	for (i = 0; i < TG1_MAX_STATIONS; i++) {
+@@ -2043,7 +2314,8 @@
+ 	int err = 0;
+ 
+ 	mutex_lock(&wifi->state_lock);
+-	if (tg1_link_active(wifi) || !netif_running(request->wdev->netdev)) {
++	if (tg1_link_active(wifi) || wifi->dfs_vap ||
++	    tg1_radar_pending(wifi) || !netif_running(request->wdev->netdev)) {
+ 		err = -EBUSY;
+ 	} else {
+ 		for (band = NL80211_BAND_2GHZ; band <= NL80211_BAND_5GHZ && !err; band++) {
+@@ -2066,7 +2338,7 @@
+ 
+ 	if (!request->n_channels || request->n_channels > TG1_SCAN_CHANNELS)
+ 		return -EINVAL;
+-	if (wifi->ap_vap || wifi->scan_request)
++	if (wifi->ap_vap || wifi->scan_request || wifi->dfs_vap || tg1_radar_pending(wifi))
+ 		return -EBUSY;
+ 	wifi->scan_request = request;
+ 	wiphy_work_queue(wiphy, &wifi->scan_work);
+@@ -2226,6 +2498,16 @@
+ 			return 3;
+ 	}
+ 	return TG1_PROTOCOL_11G;
++}
++
++static bool tg1_dfs_target(const struct cfg80211_chan_def *chandef)
++{
++	return chandef->chan->band == NL80211_BAND_5GHZ &&
++	       chandef->chan->hw_value == 36 &&
++	       chandef->width == NL80211_CHAN_WIDTH_160 &&
++	       chandef->center_freq1 == 5250 &&
++	       !chandef->center_freq2 && !chandef->freq1_offset &&
++	       !chandef->punctured;
+ }
+ 
+ /* The firmware encodes the primary position within its bonded channel. */
+@@ -2256,9 +2538,271 @@
+ 		default:
+ 			return -EINVAL;
+ 		}
++	case NL80211_CHAN_WIDTH_160:
++		return tg1_dfs_target(chandef) ? 7 : -EOPNOTSUPP;
+ 	default:
+ 		return -EOPNOTSUPP;
+ 	}
++}
++
++static int tg1_dfs_calibration_mode(struct tg1_wifi *wifi, u8 mode)
++{
++	return tg1_configure_vap(wifi, TG1_AP_VAP, TG1_CFG_CALIBRATION_MODE,
++				 &mode, sizeof(mode));
++}
++
++static int tg1_dfs_apply_cn_channels(struct tg1_wifi *wifi)
++{
++	/* WID 247 uses the firmware's channel indices and 16-byte class records. */
++	static const struct {
++		u16 first_freq;
++		u8 count;
++		u8 spacing;
++		u8 first_index;
++		u8 band;
++		u8 width;
++		u8 dfs;
++	} classes[] = {
++		{ 2412, 11,  5,  0, 0, 4, 0 },
++		{ 5180,  4, 20,  0, 1, 5, 0 },
++		{ 5260,  4, 20,  4, 1, 5, 1 },
++		{ 5745,  4, 20, 20, 1, 5, 0 },
++	};
++	u8 regdomain[8 + 16 * ARRAY_SIZE(classes)] = {
++		'C', 'N', 0, TG1_DFS_REGION_CN, ARRAY_SIZE(classes),
++	};
++	unsigned int i, j;
++
++	for (i = 0; i < ARRAY_SIZE(classes); i++) {
++		u8 *record = regdomain + 8 + i * 16;
++		u32 channels = 0;
++		int power = U8_MAX;
++
++		for (j = 0; j < classes[i].count; j++) {
++			unsigned int freq = classes[i].first_freq + classes[i].spacing * j;
++			struct ieee80211_channel *chan = ieee80211_get_channel(wifi->wiphy, freq);
++
++			if (!chan || chan->flags & IEEE80211_CHAN_DISABLED)
++				continue;
++			if (!!(chan->flags & IEEE80211_CHAN_RADAR) != classes[i].dfs ||
++			    chan->max_power < 0)
++				return -EINVAL;
++			channels |= BIT(classes[i].first_index + j);
++			power = min(power, chan->max_power);
++		}
++		if (!channels)
++			return -EINVAL;
++
++		record[0] = classes[i].band;
++		record[1] = classes[i].width;
++		record[2] = classes[i].dfs;
++		record[4] = power;
++		put_unaligned_le16(power * 10, record + 6);
++		put_unaligned_le32(channels, record + 12);
++	}
++	return tg1_configure_vap(wifi, TG1_AP_VAP, TG1_CFG_REGDOMAIN, regdomain, sizeof(regdomain));
++}
++
++static int tg1_dfs_tune(struct tg1_wifi *wifi)
++{
++	const u8 cn = TG1_DFS_REGION_CN;
++	const u8 cac = 1;
++	const u8 wait_start = 3;
++	u8 msg[TG1_HCC_HEADER + 80] = { [1] = 1, [3] = TG1_AP_VAP,
++		[4] = sizeof(msg), [6] = TG1_HCC_CHANNEL_SYNC,
++		[TG1_HCC_HEADER + 76] = 1 };
++	void __iomem *vap;
++	u32 address, channel;
++	int err;
++
++	err = tg1_configure_vap(wifi, TG1_AP_VAP, TG1_CFG_DFS_REGION, &cn,
++				sizeof(cn));
++	if (!err)
++		err = tg1_dfs_apply_cn_channels(wifi);
++	if (!err)
++		err = tg1_configure_vap(wifi, TG1_AP_VAP, TG1_CFG_VAP_STATE,
++					&wait_start, sizeof(wait_start));
++	if (!err)
++		err = tg1_factory_trim(wifi);
++	if (!err)
++		err = tg1_dfs_calibration_mode(wifi, 3);
++	if (!err)
++		err = tg1_set_channel(wifi, TG1_AP_VAP, 1, 36, 7);
++	if (err)
++		return err;
++
++	address = tg1_firmware_ap_vap_address(wifi);
++	if (!address)
++		return -ENODATA;
++	vap = tg1_fw_memory(wifi, address, 92);
++	if (!vap)
++		return -EFAULT;
++	/* WID 292 must commit primary 36, band 1, width 7 and index 0. */
++	err = readl_poll_timeout(vap + 16, channel, channel == 0x00070124,
++				50, 100000);
++	if (err)
++		return err;
++	if (tg1_radar_pending(wifi))
++		return -EAGAIN;
++	/* HCC 0/27 overwrites the firmware's 76-byte channel and VAP block. */
++	memcpy_fromio(msg + TG1_HCC_HEADER, vap + 16, 76);
++	err = tg1_dfs_calibration_mode(wifi, 2);
++	if (!err && tg1_radar_pending(wifi))
++		err = -EAGAIN;
++	if (!err)
++		err = tg1_send_sync(wifi, msg, sizeof(msg));
++	if (!err)
++		err = tg1_configure_vap(wifi, TG1_AP_VAP, TG1_CFG_DFS_CAC, &cac,
++					sizeof(cac));
++	if (!err)
++		err = tg1_radar_detector_ready(wifi);
++	return err;
++}
++
++static void tg1_cac_abort_locked(struct tg1_wifi *wifi)
++{
++	struct cfg80211_chan_def *chandef = &wifi->dfs_chandef;
++	const u8 cac = 0;
++
++	lockdep_assert_held(&wifi->state_lock);
++	lockdep_assert_wiphy(wifi->wiphy);
++	if (!wifi->dfs_vap || wifi->ap_vap)
++		return;
++
++	wiphy_hrtimer_work_cancel(wifi->wiphy, &wifi->cac_work);
++	wifi->cac_started = false;
++	wifi->cac_complete = false;
++	wifi->dfs_vap = false;
++	if (!tg1_radar_watchdog_ready(wifi)) {
++		tg1_configure_vap(wifi, TG1_AP_VAP, TG1_CFG_DFS_CAC, &cac, sizeof(cac));
++		tg1_dfs_calibration_mode(wifi, 0);
++	}
++	tg1_stop_firmware_vap(wifi, TG1_AP_VAP, 2);
++	tg1_radar_disarm(wifi);
++	if (wifi->wdev.links[0].cac_started) {
++		dev_info(wifi->dev, "DFS CAC listen aborted: primary %u MHz center %u MHz\n",
++			 chandef->chan->center_freq, chandef->center_freq1);
++		cfg80211_cac_event(wifi->wdev.netdev, chandef, NL80211_RADAR_CAC_ABORTED,
++				   GFP_KERNEL, 0);
++	}
++}
++
++static void tg1_cac_work(struct wiphy *wiphy, struct wiphy_work *work)
++{
++	struct tg1_wifi *wifi = tg1_wiphy_to_wifi(wiphy);
++	struct cfg80211_chan_def *chandef = &wifi->dfs_chandef;
++	struct wireless_dev *wdev = &wifi->wdev;
++	unsigned long cfg_deadline, ticks;
++	ktime_t now, remains;
++
++	mutex_lock(&wifi->state_lock);
++	if (!wifi->cac_started || tg1_radar_pending(wifi))
++		goto unlock;
++	if (!READ_ONCE(wifi->dfs_cn) || !wdev->links[0].cac_started ||
++	    !netif_running(wdev->netdev) ||
++	    !cfg80211_chandef_identical(chandef, &wdev->links[0].ap.chandef) ||
++	    !cfg80211_chandef_dfs_usable(wiphy, chandef))
++		goto abort;
++
++	now = ktime_get();
++	remains = ktime_sub(ktime_add_ms(wifi->cac_listen_start,
++					wifi->cac_time_ms), now);
++	cfg_deadline = wdev->links[0].cac_start_time +
++		msecs_to_jiffies(wdev->links[0].cac_time_ms);
++	ticks = jiffies;
++	if (time_before(ticks, cfg_deadline))
++		remains = max_t(ktime_t, remains, jiffies_to_nsecs(cfg_deadline - ticks + 1));
++	if (remains > 0) {
++		wiphy_hrtimer_work_queue(wiphy, &wifi->cac_work, remains);
++		goto unlock;
++	}
++	if (tg1_radar_detector_ready(wifi) || tg1_radar_tx_snapshot(wifi, false))
++		goto abort;
++	now = ktime_get();
++	if (tg1_radar_finish_cac(wifi, chandef)) {
++		wifi->cac_started = false;
++		wifi->cac_complete = true;
++		dev_info(wifi->dev, "DFS CAC listen completed: elapsed_ms=%lld end_ns=%lld\n",
++			 ktime_ms_delta(now, wifi->cac_listen_start), ktime_to_ns(now));
++	}
++	goto unlock;
++
++abort:
++	tg1_cac_abort_locked(wifi);
++unlock:
++	mutex_unlock(&wifi->state_lock);
++}
++
++static int tg1_start_radar_detection(struct wiphy *wiphy, struct net_device *netdev,
++				     struct cfg80211_chan_def *chandef,
++				     u32 cac_time_ms, int link_id)
++{
++	struct tg1_wifi *wifi = tg1_wiphy_to_wifi(wiphy);
++	int err;
++
++	if (link_id || wifi->wdev.iftype != NL80211_IFTYPE_AP ||
++	    !tg1_dfs_target(chandef))
++		return -EOPNOTSUPP;
++	mutex_lock(&wifi->state_lock);
++	if (!READ_ONCE(wifi->dfs_cn)) {
++		err = -EACCES;
++		goto unlock;
++	}
++	if (wifi->woe_fault) {
++		err = -EIO;
++		goto unlock;
++	}
++	if (!netif_running(netdev) || tg1_link_active(wifi) || wifi->scan_request ||
++	    wifi->dfs_vap || tg1_radar_pending(wifi)) {
++		err = -EBUSY;
++		goto unlock;
++	}
++	err = tg1_radar_watchdog_ready(wifi);
++	if (err)
++		goto unlock;
++	err = tg1_create_vap(wifi, TG1_AP_VAP, 2, 1);
++	if (err)
++		goto unlock;
++
++	wifi->dfs_chandef = *chandef;
++	wifi->dfs_vap = true;
++	err = tg1_radar_arm(wifi);
++	if (!err)
++		err = tg1_dfs_tune(wifi);
++	if (!err)
++		err = tg1_radar_tx_snapshot(wifi, true);
++	if (err) {
++		dev_err(wifi->dev, "WCPU DFS tuning failed: %d\n", err);
++		tg1_cac_abort_locked(wifi);
++		goto unlock;
++	}
++	if (tg1_radar_pending(wifi)) {
++		err = -EAGAIN;
++		goto unlock;
++	}
++	/* nl80211 sets its own CAC start time immediately after we return. */
++	wifi->cac_listen_start = ktime_get();
++	wifi->cac_time_ms = max(cac_time_ms, (u32)IEEE80211_DFS_MIN_CAC_TIME_MS);
++	wifi->cac_started = true;
++	wiphy_hrtimer_work_queue(wiphy, &wifi->cac_work, ms_to_ktime(wifi->cac_time_ms));
++	dev_info(wifi->dev, "DFS CAC listen started: primary %u MHz center %u MHz duration_ms=%u start_ns=%lld\n",
++		 chandef->chan->center_freq, chandef->center_freq1, wifi->cac_time_ms,
++		 ktime_to_ns(wifi->cac_listen_start));
++unlock:
++	mutex_unlock(&wifi->state_lock);
++	return err;
++}
++
++static void tg1_end_cac(struct wiphy *wiphy, struct net_device *netdev,
++		       unsigned int link_id)
++{
++	struct tg1_wifi *wifi = tg1_wiphy_to_wifi(wiphy);
++
++	if (link_id)
++		return;
++	mutex_lock(&wifi->state_lock);
++	tg1_cac_abort_locked(wifi);
++	mutex_unlock(&wifi->state_lock);
+ }
+ 
+ static int tg1_start_ap(struct wiphy *wiphy, struct net_device *netdev,
+@@ -2273,9 +2817,11 @@
+ 	u8 ssid[36] = { settings->ssid_len };
+ 	const u8 bss_type[4] = { 1 };
+ 	const u8 wait_start = 3;
++	const u8 cac = 0;
+ 	const struct cfg80211_crypto_settings *crypto = &settings->crypto;
+ 	u8 beacon[sizeof(wifi->beacon)] = {};
+ 	u8 rate[4] = { 1 };
++	bool dfs = tg1_dfs_target(&settings->chandef);
+ 	int width, err;
+ 
+ 	if (!settings->ssid_len || settings->ssid_len > IEEE80211_MAX_SSID_LEN)
+@@ -2287,12 +2833,11 @@
+ 		return width;
+ 	if (!band && width)
+ 		return -EOPNOTSUPP;
+-	/* DFS availability does not establish in-service radar monitoring. */
+ 	err = cfg80211_chandef_dfs_required(wiphy, &settings->chandef,
+ 					    NL80211_IFTYPE_AP);
+ 	if (err < 0)
+ 		return err;
+-	if (err > 0)
++	if ((err > 0) != dfs)
+ 		return -EOPNOTSUPP;
+ 	if (wifi->woe_selected && (!band || !settings->privacy))
+ 		return -EOPNOTSUPP;
+@@ -2318,17 +2863,39 @@
+ 		err = -EIO;
+ 		goto unlock;
+ 	}
++	if (tg1_link_active(wifi) || wifi->scan_request || wifi->cac_started ||
++	    tg1_radar_pending(wifi)) {
++		err = -EBUSY;
++		goto unlock;
++	}
++	if (dfs && (!READ_ONCE(wifi->dfs_cn) || !wifi->dfs_vap || !wifi->cac_complete ||
++	    !cfg80211_chandef_identical(&wifi->dfs_chandef, &settings->chandef) ||
++	    !cfg80211_reg_can_beacon(wiphy, &settings->chandef, NL80211_IFTYPE_AP))) {
++		err = -EAGAIN;
++		goto unlock;
++	}
++	if (!dfs && wifi->dfs_vap)
++		tg1_cac_abort_locked(wifi);
+ 	if (wifi->woe_selected) {
+ 		err = hsan_woe_verify(wifi->dev);
+ 		if (err)
+ 			goto unlock;
+ 	}
+-	err = tg1_create_vap(wifi, TG1_AP_VAP, 2, band);
+-	if (err)
+-		goto unlock;
+-	err = tg1_set_channel(wifi, TG1_AP_VAP, band, chan->hw_value, width);
+-	if (!err)
+-		err = tg1_factory_trim(wifi);
++	if (dfs) {
++		err = tg1_radar_detector_ready(wifi);
++		if (!err)
++			err = tg1_configure_vap(wifi, TG1_AP_VAP, TG1_CFG_DFS_CAC,
++						&cac, sizeof(cac));
++		if (!err)
++			err = tg1_dfs_calibration_mode(wifi, 0);
++	} else {
++		err = tg1_create_vap(wifi, TG1_AP_VAP, 2, band);
++		if (err)
++			goto unlock;
++		err = tg1_set_channel(wifi, TG1_AP_VAP, band, chan->hw_value, width);
++		if (!err)
++			err = tg1_factory_trim(wifi);
++	}
+ 	if (!err)
+ 		err = tg1_configure_vap(wifi, TG1_AP_VAP, TG1_CFG_SSID, ssid, sizeof(ssid));
+ 	if (!err)
+@@ -2345,6 +2912,8 @@
+ 		err = tg1_configure_vap(wifi, TG1_AP_VAP, TG1_CFG_BEACON, beacon, sizeof(beacon));
+ 	if (!err && rate_mask)
+ 		err = tg1_configure_vap(wifi, TG1_AP_VAP, TG1_CFG_BEACON_RATE, rate, sizeof(rate));
++	if (!err && dfs && (!READ_ONCE(wifi->dfs_cn) || tg1_radar_pending(wifi)))
++		err = -EAGAIN;
+ 	if (!err)
+ 		err = tg1_start_vap(wifi, TG1_AP_VAP, protocol, band, width);
+ 	if (!err && wifi->woe_selected) {
+@@ -2359,18 +2928,32 @@
+ 		if (!err)
+ 			err = tg1_native_start(wifi, band);
+ 	}
+-	if (err && wifi->data_rx.rpu)
+-		tg1_stop_data_rx(wifi);
+-	if (err) {
+-		tg1_stop_firmware_vap(wifi, TG1_AP_VAP, 2);
+-	} else {
++	if (!err) {
+ 		memcpy(wifi->beacon, beacon, sizeof(beacon));
+ 		wifi->ap_chandef = settings->chandef;
+ 		wifi->protected_ap = settings->privacy;
+ 		wifi->woe_eapol_tx_traces = 0;
+-		smp_store_release(&wifi->ap_vap, true);
+-		netif_carrier_on(netdev);
+-		netif_wake_queue(netdev);
++		if (dfs) {
++			if (!tg1_radar_start_ap(wifi, netdev))
++				err = -EAGAIN;
++			wifi->cac_complete = false;
++		} else {
++			smp_store_release(&wifi->ap_vap, true);
++			netif_carrier_on(netdev);
++			netif_wake_queue(netdev);
++		}
++	}
++	if (err) {
++		if (wifi->data_rx.rpu) {
++			tg1_native_stop(wifi);
++			tg1_stop_data_rx(wifi);
++		}
++		wifi->protected_ap = false;
++		if (dfs)
++			tg1_cac_abort_locked(wifi);
++		else
++			tg1_stop_firmware_vap(wifi, TG1_AP_VAP, 2);
++	} else {
+ 		dev_info(wifi->dev, "WCPU consumed AP start on %u MHz, center %u MHz, bandwidth code %u, protocol %u\n",
+ 			 chan->center_freq, settings->chandef.center_freq1, width, protocol);
+ 	}
+@@ -2417,56 +3000,143 @@
+ 	return ret;
+ }
+ 
+-static int tg1_stop_ap(struct wiphy *wiphy, struct net_device *netdev, unsigned int link_id)
+-{
+-	struct tg1_wifi *wifi = tg1_wiphy_to_wifi(wiphy);
+-	int err = 0;
+-
++static int tg1_del_sta_fw(struct tg1_wifi *wifi, u16 id, const u8 *mac);
++
++static int tg1_delete_station(struct tg1_wifi *wifi, struct tg1_station *sta)
++{
++	int err;
++
++	lockdep_assert_held(&wifi->state_lock);
+ 	if (wifi->woe_selected) {
+-		err = hsan_woe_ft_quiesce(netdev);
++		err = hsan_woe_sta_remove(wifi->dev, sta->id);
+ 		if (err)
+ 			return err;
+ 	}
++	err = tg1_del_sta_fw(wifi, sta->id, sta->address);
++	if (!err && wifi->woe_selected)
++		err = hsan_woe_sta_fw_deleted(wifi->dev, sta->id, sta->address);
++	return err;
++}
++
++static int tg1_stop_ap_locked(struct tg1_wifi *wifi, struct net_device *netdev,
++			      bool radar)
++{
++	unsigned int i, tid;
++	int err = 0;
++
++	lockdep_assert_held(&wifi->state_lock);
++	if (!wifi->ap_vap) {
++		tg1_cac_abort_locked(wifi);
++		return 0;
++	}
++	if (wifi->woe_selected) {
++		err = tg1_quiesce_station_flows(wifi, netdev);
++		if (err && !radar)
++			return err;
++	}
++
++	spin_lock_bh(&wifi->data_tx_queue.lock);
++	WRITE_ONCE(wifi->ap_vap, false);
++	netif_stop_queue(netdev);
++	spin_unlock_bh(&wifi->data_tx_queue.lock);
++	skb_queue_purge(&wifi->data_tx_queue);
++	netif_carrier_off(netdev);
++	if (wifi->woe_selected && !err) {
++		for (i = 0; i < TG1_MAX_STATIONS; i++) {
++			struct tg1_station *sta = &wifi->stations[i];
++
++			if (!sta->id)
++				continue;
++			/* Forced DFS stop can precede hostapd's DEL_STATION callbacks. */
++			if (wifi->dfs_vap)
++				err = tg1_delete_station(wifi, sta);
++			else
++				err = hsan_woe_sta_remove(wifi->dev, sta->id);
++			if (err)
++				break;
++		}
++	}
++	if (err)
++		wifi->woe_fault = true;
++	tg1_native_stop(wifi);
++	tg1_stop_firmware_vap(wifi, TG1_AP_VAP, 2);
++	if (wifi->dfs_vap) {
++		wifi->dfs_vap = false;
++		tg1_radar_disarm(wifi);
++	}
++	WRITE_ONCE(wifi->data_wait_id, U8_MAX);
++	if (wifi->data_rx.rpu)
++		tg1_stop_data_rx(wifi);
++	for (i = 0; i < TG1_MAX_STATIONS; i++)
++		for (tid = 0; tid < TG1_TX_TID_COUNT; tid++)
++			tg1_replace_rx_ba(wifi, &wifi->stations[i], tid, NULL);
++	skb_queue_purge(&wifi->ba_actions);
++	spin_lock_bh(&wifi->rx_sta_lock);
++	wifi->protected_ap = false;
++	wifi->group_keys = 0;
++	wifi->group_key_index = 0;
++	memset(wifi->stations, 0, sizeof(wifi->stations));
++	spin_unlock_bh(&wifi->rx_sta_lock);
++	return err;
++}
++
++static int tg1_stop_ap(struct wiphy *wiphy, struct net_device *netdev, unsigned int link_id)
++{
++	struct tg1_wifi *wifi = tg1_wiphy_to_wifi(wiphy);
++	int err;
++
+ 	mutex_lock(&wifi->state_lock);
+-	if (wifi->ap_vap) {
+-		unsigned int i, tid;
+-
+-		spin_lock_bh(&wifi->data_tx_queue.lock);
+-		WRITE_ONCE(wifi->ap_vap, false);
+-		netif_stop_queue(netdev);
+-		spin_unlock_bh(&wifi->data_tx_queue.lock);
+-		skb_queue_purge(&wifi->data_tx_queue);
+-		netif_carrier_off(netdev);
+-		if (wifi->woe_selected) {
+-			for (i = 0; i < TG1_MAX_STATIONS; i++) {
+-				if (!wifi->stations[i].id)
+-					continue;
+-				err = hsan_woe_sta_remove(wifi->dev, wifi->stations[i].id);
+-				if (err) {
+-					wifi->woe_fault = true;
+-					goto unlock;
+-				}
+-			}
+-		}
+-		tg1_native_stop(wifi);
+-		tg1_stop_firmware_vap(wifi, TG1_AP_VAP, 2);
+-		WRITE_ONCE(wifi->data_wait_id, U8_MAX);
+-		if (wifi->data_rx.rpu)
+-			tg1_stop_data_rx(wifi);
+-		for (i = 0; i < TG1_MAX_STATIONS; i++)
+-			for (tid = 0; tid < TG1_TX_TID_COUNT; tid++)
+-				tg1_replace_rx_ba(wifi, &wifi->stations[i], tid, NULL);
+-		skb_queue_purge(&wifi->ba_actions);
+-		spin_lock_bh(&wifi->rx_sta_lock);
+-		wifi->protected_ap = false;
+-		wifi->group_keys = 0;
+-		wifi->group_key_index = 0;
+-		memset(wifi->stations, 0, sizeof(wifi->stations));
+-		spin_unlock_bh(&wifi->rx_sta_lock);
+-	}
+-unlock:
++	err = tg1_stop_ap_locked(wifi, netdev, false);
+ 	mutex_unlock(&wifi->state_lock);
+ 	return err;
++}
++
++static bool tg1_dfs_radar_stop(struct tg1_wifi *wifi,
++			       struct cfg80211_chan_def *chandef)
++{
++	int err;
++
++	lockdep_assert_wiphy(wifi->wiphy);
++	mutex_lock(&wifi->state_lock);
++	*chandef = wifi->dfs_chandef;
++	if (wifi->dfs_vap) {
++		err = tg1_stop_ap_locked(wifi, wifi->wdev.netdev, true);
++		if (err)
++			dev_err(wifi->dev, "DFS AP offload teardown failed: %d\n", err);
++	}
++	mutex_unlock(&wifi->state_lock);
++	return chandef->chan != NULL;
++}
++
++static void tg1_dfs_reg_work(struct wiphy *wiphy, struct wiphy_work *work)
++{
++	struct tg1_wifi *wifi = tg1_wiphy_to_wifi(wiphy);
++
++	mutex_lock(&wifi->state_lock);
++	if (wifi->dfs_vap && !READ_ONCE(wifi->dfs_cn)) {
++		bool active = wifi->ap_vap;
++		int err;
++
++		err = tg1_stop_ap_locked(wifi, wifi->wdev.netdev, true);
++		if (err)
++			dev_err(wifi->dev, "DFS regulatory shutdown failed: %d\n", err);
++		if (active)
++			cfg80211_stop_iface(wiphy, &wifi->wdev, GFP_KERNEL);
++	}
++	mutex_unlock(&wifi->state_lock);
++}
++
++static void tg1_dfs_reg_notifier(struct wiphy *wiphy, struct regulatory_request *request)
++{
++	struct tg1_wifi *wifi = tg1_wiphy_to_wifi(wiphy);
++	bool cn = !request->intersect && request->dfs_region == NL80211_DFS_FCC &&
++		  request->alpha2[0] == 'C' && request->alpha2[1] == 'N';
++
++	if (READ_ONCE(wifi->dfs_cn) == cn)
++		return;
++	WRITE_ONCE(wifi->dfs_cn, cn);
++	if (!cn)
++		wiphy_work_queue(wiphy, &wifi->dfs_reg_work);
+ }
+ 
+ static int tg1_get_channel(struct wiphy *wiphy, struct wireless_dev *wdev,
+@@ -2492,7 +3162,8 @@
+ 		err = -EOPNOTSUPP;
+ 	else if (wifi->woe_selected && type != NL80211_IFTYPE_AP)
+ 		err = -EOPNOTSUPP;
+-	else if (type != wifi->wdev.iftype && tg1_link_active(wifi))
++	else if (type != wifi->wdev.iftype &&
++		 (tg1_link_active(wifi) || wifi->dfs_vap || tg1_radar_pending(wifi)))
+ 		err = -EBUSY;
+ 	else
+ 		wifi->wdev.iftype = type;
+@@ -3057,7 +3728,8 @@
+ 	return ((rx_map >> 2) & 3) != 3 && ((tx_map >> 2) & 3) != 3 ? 2 : 1;
+ }
+ 
+-static int tg1_sta_rates(const struct link_station_parameters *link, bool band_5g, u8 *rates)
++static int tg1_sta_rates(const struct link_station_parameters *link,
++			 const struct cfg80211_chan_def *chandef, u8 *rates)
+ {
+ 	const struct ieee80211_ht_cap *ht = link->ht_capa;
+ 	const struct ieee80211_vht_cap *vht = link->vht_capa;
+@@ -3070,7 +3742,7 @@
+ 		memset(rates + 185, 0, 12);
+ 		memcpy(rates + 185, link->supported_rates, link->supported_rates_len);
+ 	}
+-	if (!band_5g) {
++	if (chandef->chan->band != NL80211_BAND_5GHZ) {
+ 		if (he) {
+ 			if (!ieee80211_he_capa_size_ok((const u8 *)he, link->he_capa_len))
+ 				return -EINVAL;
+@@ -3133,6 +3805,16 @@
+ 		put_unaligned_le16(rx_map, rates + 21);
+ 		put_unaligned_le16(tx_map, rates + 23);
+ 		memset(rates + 25, 0xff, 8);
++		if (chandef->width == NL80211_CHAN_WIDTH_160 &&
++		    (he->phy_cap_info[0] & IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G)) {
++			rx_map = get_unaligned_le16(mcs + 4) | 0xfff0;
++			tx_map = get_unaligned_le16(mcs + 6) | 0xfff0;
++			if ((rx_map & 3) != 3 && (tx_map & 3) != 3) {
++				rates[10] |= IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G;
++				put_unaligned_le16(rx_map, rates + 25);
++				put_unaligned_le16(tx_map, rates + 27);
++			}
++		}
+ 		if (he->phy_cap_info[6] & IEEE80211_HE_PHY_CAP6_PPE_THRESHOLD_PRESENT) {
+ 			size_t len = ieee80211_he_ppe_size(*ppe, he->phy_cap_info);
+ 
+@@ -3147,6 +3829,17 @@
+ 	return 0;
+ }
+ 
++static u8 tg1_sta_bandwidth(const struct cfg80211_chan_def *chandef, const u8 *rates)
++{
++	if (chandef->width == NL80211_CHAN_WIDTH_160 &&
++	    (rates[10] & IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G))
++		return 3;
++	if (!rates[10])
++		return 0;
++	return chandef->width == NL80211_CHAN_WIDTH_80 ||
++	       chandef->width == NL80211_CHAN_WIDTH_160 ? 2 : 1;
++}
++
+ static int tg1_sync_sta_rates(struct tg1_wifi *wifi, const u8 *rates)
+ {
+ 	u8 user_info[16] = {};
+@@ -3155,9 +3848,12 @@
+ 	int err;
+ 
+ 	if (rates[2] && wifi->ap_chandef.chan->band == NL80211_BAND_5GHZ) {
+-		bw = !!rates[10] * (wifi->ap_chandef.width == NL80211_CHAN_WIDTH_80 ? 2 : 1);
+-		streams = tg1_two_stream_nss(get_unaligned_le16(rates + 21),
+-					     get_unaligned_le16(rates + 23));
++		unsigned int mcs;
++
++		bw = tg1_sta_bandwidth(&wifi->ap_chandef, rates);
++		mcs = bw == 3 ? 25 : 21;
++		streams = tg1_two_stream_nss(get_unaligned_le16(rates + mcs),
++					     get_unaligned_le16(rates + mcs + 2));
+ 		factor = max_t(u8, rates[143],
+ 			       FIELD_GET(IEEE80211_VHT_CAP_MAX_A_MPDU_LENGTH_EXPONENT_MASK,
+ 					 get_unaligned_le32(rates + 120)));
+@@ -3191,6 +3887,7 @@
+ 	unsigned int peer = id - TG1_FIRST_STATION;
+ 	u8 frame[TG1_HCC_HEADER + 264] = { [1] = 1, [3] = TG1_AP_VAP,
+ 					  [6] = TG1_HCC_STA_SCHED };
++	u8 bw = tg1_sta_bandwidth(&wifi->ap_chandef, rates);
+ 	int err;
+ 
+ 	if (!wifi->peer_context[peer]) {
+@@ -3218,8 +3915,8 @@
+ 	memcpy(frame + 96, rates + 2, 62);
+ 	memcpy(frame + 158, rates + 64, 50);
+ 	/* HCC 0/12 also installs the bandwidth for a peer with the override set. */
+-	if (rates[10] && wifi->ap_chandef.width == NL80211_CHAN_WIDTH_80)
+-		frame[229] = 2;
++	if (bw >= 2)
++		frame[229] = bw;
+ 	/* WCPU pages the station's hardware context through this DMA buffer. */
+ 	put_unaligned_le32(lower_32_bits(wifi->peer_context_dma[peer]), frame + 224);
+ 	dma_wmb();
+@@ -3275,7 +3972,7 @@
+ 	put_unaligned_le16(id + TG1_LINK_PEER_OFFSET, frame + 240);
+ 	put_unaligned_le16(id, rates);
+ 	rates[197] = wifi->ap_chandef.chan->band == NL80211_BAND_5GHZ ? TG1_PROTOCOL_11A : TG1_PROTOCOL_11G;
+-	err = tg1_sta_rates(link, wifi->ap_chandef.chan->band == NL80211_BAND_5GHZ, rates);
++	err = tg1_sta_rates(link, &wifi->ap_chandef, rates);
+ 	if (err)
+ 		return err;
+ 	put_unaligned_le16(id, state);
+@@ -3331,14 +4028,10 @@
+ 			continue;
+ 		if (wifi->woe_selected) {
+ 			err = tg1_quiesce_station_flows(wifi, netdev);
+-			if (!err)
+-				err = hsan_woe_sta_remove(wifi->dev, sta->id);
+ 			if (err)
+ 				break;
+ 		}
+-		err = tg1_del_sta_fw(wifi, sta->id, sta->address);
+-		if (!err && wifi->woe_selected)
+-			err = hsan_woe_sta_fw_deleted(wifi->dev, sta->id, sta->address);
++		err = tg1_delete_station(wifi, sta);
+ 		if (err)
+ 			break;
+ 		for (tid = 0; tid < TG1_TX_TID_COUNT; tid++)
+@@ -3378,7 +4071,7 @@
+ 	}
+ 	if (link->ht_capa || link->vht_capa || link->he_capa || link->supported_rates_len) {
+ 		memcpy(rates, sta->rates, sizeof(rates));
+-		err = tg1_sta_rates(link, wifi->ap_chandef.chan->band == NL80211_BAND_5GHZ, rates);
++		err = tg1_sta_rates(link, &wifi->ap_chandef, rates);
+ 		if (!err)
+ 			err = tg1_sync_sta_rates(wifi, rates);
+ 		if (!err)
+@@ -3500,8 +4193,10 @@
+ 
+ static bool tg1_prepare_sta_caps(struct tg1_wifi *wifi, struct tg1_station *sta, __be16 protocol)
+ {
+-	/* Reference single-link AX211 HE80 capability word. */
++	/* Reference single-link AX211 HE capability word. */
+ 	u8 caps[24] = { 0x03, 0x54, 0x00, 0x0a };
++	unsigned int mcs;
++	u8 bw;
+ 	int err;
+ 
+ 	if ((!wifi->native_tx.replay_sta_caps && !wifi->woe_selected) ||
+@@ -3510,10 +4205,11 @@
+ 	if (!sta->pairwise_key || !(sta->flags & BIT(NL80211_STA_FLAG_AUTHORIZED)) ||
+ 	    !READ_ONCE(sta->protected_ip_rx) || !tg1_retire_data_tx(wifi))
+ 		return false;
+-	if (!sta->rates[2] || wifi->ap_chandef.chan->band != NL80211_BAND_5GHZ ||
+-	    wifi->ap_chandef.width != NL80211_CHAN_WIDTH_80 ||
+-	    get_unaligned_le16(sta->rates + 21) != 0xfffa ||
+-	    get_unaligned_le16(sta->rates + 23) != 0xfffa ||
++	bw = tg1_sta_bandwidth(&wifi->ap_chandef, sta->rates);
++	mcs = bw == 3 ? 25 : 21;
++	if (!sta->rates[2] || wifi->ap_chandef.chan->band != NL80211_BAND_5GHZ || bw < 2 ||
++	    get_unaligned_le16(sta->rates + mcs) != TG1_HE_MCS_2SS_0_11 ||
++	    get_unaligned_le16(sta->rates + mcs + 2) != TG1_HE_MCS_2SS_0_11 ||
+ 	    sta->sta_caps_sent)
+ 		return true;
+ 	if (protocol != htons(ETH_P_IP) && protocol != htons(ETH_P_IPV6))
+@@ -3711,6 +4407,31 @@
+ 	mutex_unlock(&wifi->state_lock);
+ }
+ 
++static void tg1_log_sta_rate_sample(struct tg1_wifi *wifi, const struct tg1_station *sta)
++{
++	u8 query[TG1_STA_RATE_SAMPLE_LEN] = {};
++	bool ready;
++	int err;
++
++	put_unaligned_le16(sta->id, query + 2);
++	mutex_lock(&wifi->state_lock);
++	spin_lock_bh(&wifi->sta_rate_lock);
++	reinit_completion(&wifi->sta_rate_done);
++	wifi->sta_rate_peer = sta->id;
++	spin_unlock_bh(&wifi->sta_rate_lock);
++	err = tg1_configure_vap(wifi, TG1_AP_VAP, TG1_CFG_STA_RATE_SAMPLE, query, sizeof(query));
++	ready = !err && wait_for_completion_timeout(&wifi->sta_rate_done, msecs_to_jiffies(100));
++	spin_lock_bh(&wifi->sta_rate_lock);
++	wifi->sta_rate_peer = 0;
++	spin_unlock_bh(&wifi->sta_rate_lock);
++	if (ready)
++		dev_info_ratelimited(wifi->dev,
++				     "WID 489 peer %u rate cache: TX %u RX %u kb/s, TX MCS raw %#x RX MCS raw %#x\n",
++				     sta->id, wifi->sta_rate_kbps[0], wifi->sta_rate_kbps[1],
++				     wifi->sta_rate_mcs[0], wifi->sta_rate_mcs[1]);
++	mutex_unlock(&wifi->state_lock);
++}
++
+ static int tg1_get_sta(struct wiphy *wiphy, struct net_device *netdev, const u8 *mac,
+ 			struct station_info *info)
+ {
+@@ -3724,6 +4445,9 @@
+ 			       BIT(NL80211_STA_FLAG_AUTHENTICATED) | BIT(NL80211_STA_FLAG_ASSOCIATED);
+ 	info->sta_flags.set = sta->flags & info->sta_flags.mask;
+ 	info->filled = BIT_ULL(NL80211_STA_INFO_CONNECTED_TIME) | BIT_ULL(NL80211_STA_INFO_STA_FLAGS);
++	if (wifi->ap_chandef.width == NL80211_CHAN_WIDTH_160 &&
++	    sta->flags & BIT(NL80211_STA_FLAG_AUTHORIZED))
++		tg1_log_sta_rate_sample(wifi, sta);
+ 	return 0;
+ }
+ 
+@@ -4092,7 +4816,8 @@
+ 	assoc->u.assoc_req.listen_interval = cpu_to_le16(10);
+ 
+ 	mutex_lock(&wifi->state_lock);
+-	if (tg1_link_active(wifi) || wifi->scan_request) {
++	if (tg1_link_active(wifi) || wifi->scan_request || wifi->dfs_vap ||
++	    tg1_radar_pending(wifi)) {
+ 		err = -EBUSY;
+ 		goto unlock;
+ 	}
+@@ -4275,6 +5000,8 @@
+ 	.scan = tg1_scan,
+ 	.abort_scan = tg1_abort_scan,
+ 	.start_ap = tg1_start_ap,
++	.start_radar_detection = tg1_start_radar_detection,
++	.end_cac = tg1_end_cac,
+ 	.change_beacon = tg1_change_beacon,
+ 	.set_txq_params = tg1_set_txq_params,
+ 	.stop_ap = tg1_stop_ap,
+@@ -4321,6 +5048,8 @@
+ 	unsigned int echo_len = 0;
+ 	int err;
+ 
++	if (tg1_radar_pending(wifi))
++		return -ENETDOWN;
+ 	if (unlikely(!tg1_link_active(wifi) || skb_headlen(skb) < ETH_HLEN ||
+ 		     skb->len > ETH_FRAME_LEN))
+ 		return -EINVAL;
+@@ -4557,7 +5286,7 @@
+ 	bool kick = !high_band || !netdev_xmit_more();
+ 
+ 	spin_lock(&queue->lock);
+-	if (!tg1_link_active(wifi)) {
++	if (!tg1_link_active(wifi) || tg1_radar_pending(wifi)) {
+ 		spin_unlock(&queue->lock);
+ 		dev_core_stats_tx_dropped_inc(netdev);
+ 		dev_kfree_skb_any(skb);
+@@ -4588,16 +5317,16 @@
+ 	struct tg1_wifi *wifi = tg1_wiphy_to_wifi(wdev->wiphy);
+ 
+ 	wiphy_lock(wdev->wiphy);
+-	if (wifi->woe_selected)
++	if (wdev->iftype == NL80211_IFTYPE_AP)
+ 		tg1_stop_ap(wdev->wiphy, netdev, 0);
+ 	else
+ 		tg1_disconnect(wdev->wiphy, netdev, WLAN_REASON_DEAUTH_LEAVING);
+ 	tg1_abort_scan(wdev->wiphy, wdev);
+-	wiphy_work_flush(wdev->wiphy, &tg1_wiphy_to_wifi(wdev->wiphy)->mgmt_report_work);
+-	wiphy_work_flush(wdev->wiphy, &tg1_wiphy_to_wifi(wdev->wiphy)->ba_work);
++	wiphy_work_flush(wdev->wiphy, &wifi->mgmt_report_work);
++	wiphy_work_flush(wdev->wiphy, &wifi->ba_work);
+ 	wiphy_unlock(wdev->wiphy);
+-	cancel_work_sync(&tg1_wiphy_to_wifi(wdev->wiphy)->data_tx_work);
+-	skb_queue_purge(&tg1_wiphy_to_wifi(wdev->wiphy)->data_tx_queue);
++	cancel_work_sync(&wifi->data_tx_work);
++	skb_queue_purge(&wifi->data_tx_queue);
+ 	return 0;
+ }
+ 
+@@ -4636,12 +5365,13 @@
+ 		.he_cap = {
+ 			.has_he = true,
+ 			.he_cap_elem.phy_cap_info[0] =
+-				IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_80MHZ_IN_5G,
++				IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_80MHZ_IN_5G |
++				IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G,
+ 			.he_mcs_nss_supp = {
+ 				.rx_mcs_80 = cpu_to_le16(TG1_HE_MCS_2SS_0_11),
+ 				.tx_mcs_80 = cpu_to_le16(TG1_HE_MCS_2SS_0_11),
+-				.rx_mcs_160 = cpu_to_le16(0xffff),
+-				.tx_mcs_160 = cpu_to_le16(0xffff),
++				.rx_mcs_160 = cpu_to_le16(TG1_HE_MCS_2SS_0_11),
++				.tx_mcs_160 = cpu_to_le16(TG1_HE_MCS_2SS_0_11),
+ 				.rx_mcs_80p80 = cpu_to_le16(0xffff),
+ 				.tx_mcs_80p80 = cpu_to_le16(0xffff),
+ 			},
+@@ -4668,10 +5398,23 @@
+ 	},
+ };
+ 
++static const struct ieee80211_iface_limit tg1_dfs_limit[] = {
++	{ .max = 1, .types = BIT(NL80211_IFTYPE_AP) },
++};
++
++static const struct ieee80211_iface_combination tg1_dfs_combination = {
++	.limits = tg1_dfs_limit,
++	.n_limits = ARRAY_SIZE(tg1_dfs_limit),
++	.max_interfaces = 1,
++	.num_different_channels = 1,
++	.radar_detect_widths = BIT(NL80211_CHAN_WIDTH_160),
++	.radar_detect_regions = BIT(NL80211_DFS_FCC),
++};
++
+ static void tg1_set_band(struct wiphy *wiphy, struct ieee80211_supported_band *band,
+ 			 enum nl80211_band id, struct ieee80211_channel *channels, unsigned int count)
+ {
+-	static const u8 channels_5g[] = { 36, 40, 44, 48, 149, 153, 157, 161 };
++	static const u8 channels_5g[] = { 36, 40, 44, 48, 52, 56, 60, 64, 149, 153, 157, 161 };
+ 	unsigned int i, rate_start = id == NL80211_BAND_5GHZ ? 4 : 0;
+ 
+ 	for (i = 0; i < count; i++) {
+@@ -4698,12 +5441,47 @@
+ 		band->ht_cap.ampdu_factor = IEEE80211_HT_MAX_AMPDU_64K;
+ 		band->vht_cap.vht_supported = true;
+ 		band->vht_cap.cap = IEEE80211_VHT_CAP_MAX_MPDU_LENGTH_11454 |
++			IEEE80211_VHT_CAP_SUPP_CHAN_WIDTH_160MHZ |
+ 			FIELD_PREP(IEEE80211_VHT_CAP_MAX_A_MPDU_LENGTH_EXPONENT_MASK, 7);
+ 		band->vht_cap.vht_mcs.rx_mcs_map = cpu_to_le16(TG1_VHT_MCS_2SS_0_9);
+ 		band->vht_cap.vht_mcs.tx_mcs_map = cpu_to_le16(TG1_VHT_MCS_2SS_0_9);
+ 		ieee80211_set_sband_iftype_data(band, tg1_he_5g);
+ 	}
+ 	wiphy->bands[id] = band;
++}
++
++static void tg1_radar_work(struct wiphy *wiphy, struct wiphy_work *work)
++{
++	struct tg1_wifi *wifi = tg1_wiphy_to_wifi(wiphy);
++	struct cfg80211_chan_def chandef;
++	u32 status = 0;
++	int err;
++
++	if (!tg1_radar_pending(wifi))
++		return;
++	/* Reassert after any WCPU operation already in flight when HCC arrived. */
++	err = tg1_radar_watchdog_ready(wifi);
++	if (!err)
++		err = tg1_radar_suspend_tx(wifi);
++	if (!err)
++		err = readl_poll_timeout(wifi->peri + TG1_BAND1_TX_STATUS, status,
++					 status != U32_MAX && (status & TG1_BAND1_TX_IDLE),
++					 10, 20000);
++	if (err)
++		dev_err(wifi->dev, "DFS Band 1 TX idle wait failed: %d status=%#x\n",
++			err, status);
++	else
++		dev_info(wifi->dev, "DFS Band 1 MAC suspended, TX idle status=%#x\n", status);
++	skb_queue_purge(&wifi->data_tx_queue);
++	if (tg1_dfs_radar_stop(wifi, &chandef)) {
++		cfg80211_radar_event(wiphy, &chandef, GFP_KERNEL);
++		dev_info(wifi->dev, "cfg80211_radar_event reported DFS stop on %u/%u MHz\n",
++			 chandef.chan->center_freq, chandef.center_freq1);
++	}
++	spin_lock_bh(&wifi->radar_lock);
++	WRITE_ONCE(wifi->radar_armed, false);
++	WRITE_ONCE(wifi->radar_pending, false);
++	spin_unlock_bh(&wifi->radar_lock);
+ }
+ 
+ static int tg1_register_wlan(struct tg1_wifi *wifi)
+@@ -4721,13 +5499,19 @@
+ 		return -ENOMEM;
+ 	*(struct tg1_wifi **)wiphy_priv(wiphy) = wifi;
+ 	wiphy_work_init(&wifi->scan_work, tg1_scan_work);
++	wiphy_hrtimer_work_init(&wifi->cac_work, tg1_cac_work);
++	wiphy_work_init(&wifi->dfs_reg_work, tg1_dfs_reg_work);
++	wiphy->reg_notifier = tg1_dfs_reg_notifier;
+ 	wiphy_work_init(&wifi->mgmt_report_work, tg1_mgmt_report_work);
+ 	wiphy_work_init(&wifi->ba_work, tg1_ap_ba_work);
++	wiphy_work_init(&wifi->radar_work, tg1_radar_work);
+ 	INIT_LIST_HEAD(&wifi->mgmt_reports);
+ 	set_wiphy_dev(wiphy, wifi->dev);
+ 	wiphy->interface_modes = BIT(NL80211_IFTYPE_AP) | BIT(NL80211_IFTYPE_STATION);
+ 	if (wifi->woe_selected)
+ 		wiphy->interface_modes = BIT(NL80211_IFTYPE_AP);
++	wiphy->iface_combinations = &tg1_dfs_combination;
++	wiphy->n_iface_combinations = 1;
+ 	wiphy->flags |= WIPHY_FLAG_REPORTS_OBSS;
+ 	wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_BEACON_RATE_LEGACY);
+ 	wiphy->mgmt_stypes = tg1_mgmt_stypes;
+@@ -4929,7 +5713,8 @@
+ 	};
+ 
+ 	lockdep_assert_held(&wifi->state_lock);
+-	if (wifi->ap_vap || wifi->sta_link.connected || wifi->scan_request)
++	if ((wifi->ap_vap && !READ_ONCE(wifi->radar_armed)) || wifi->sta_link.connected ||
++	    wifi->scan_request || tg1_radar_pending(wifi))
+ 		return -EBUSY;
+ 
+ 	if (tg1_receive_frame(wifi, frame, sizeof(frame) - 1, true) != -EMSGSIZE)
+@@ -5137,6 +5922,7 @@
+ 	init_completion(&wifi->sta_link.reply_done);
+ 	wifi->sta_link.expected_subtype = U16_MAX;
+ 	spin_lock_init(&wifi->hcc_tx_lock);
++	spin_lock_init(&wifi->radar_lock);
+ 	INIT_WORK(&wifi->data_tx_work, tg1_data_tx_work);
+ 	INIT_DELAYED_WORK(&wifi->data_rx_work, tg1_data_rx_work);
+ 	INIT_DELAYED_WORK(&wifi->rx_ba_timeout, tg1_ba_timeout_work);
+@@ -5150,6 +5936,8 @@
+ 	init_completion(&wifi->mgmt_done);
+ 	init_completion(&wifi->data_done);
+ 	init_completion(&wifi->factory_done);
++	init_completion(&wifi->sta_rate_done);
++	spin_lock_init(&wifi->sta_rate_lock);
+ 	wifi->mgmt_id = U8_MAX;
+ 	wifi->data_wait_id = U8_MAX;
+ 	init_completion(&wifi->scan_done);
+@@ -5168,6 +5956,9 @@
+ 	wifi->peri = devm_platform_ioremap_resource_byname(pdev, "wifi-peri");
+ 	if (IS_ERR(wifi->peri))
+ 		return PTR_ERR(wifi->peri);
++	wifi->radar_watchdog = devm_ioremap(dev, TG1_WATCHDOG_BASE, 12);
++	if (!wifi->radar_watchdog)
++		return -ENOMEM;
+ 	/* The COMM CRG owns this MMIO window. Its WLAN ACK word is W1C. */
+ 	host_irq = platform_get_resource_byname(pdev, IORESOURCE_MEM, "host-irq");
+ 	if (!host_irq || resource_size(host_irq) != sizeof(u32))
+@@ -5262,6 +6053,10 @@
+ 	struct wiphy *wiphy = wifi->wiphy;
+ 
+ 	if (wiphy) {
++		wiphy_lock(wiphy);
++		tg1_radar_disarm(wifi);
++		wiphy_work_flush(wiphy, &wifi->radar_work);
++		wiphy_unlock(wiphy);
+ 		unregister_netdev(wifi->wdev.netdev);
+ 		if (wifi->woe_selected)
+ 			hsan_woe_ap_detach(wifi->dev);

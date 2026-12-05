@@ -1,0 +1,26 @@
+--- a/drivers/net/wireless/hisilicon/hsan-wifi/boot.c
++++ b/drivers/net/wireless/hisilicon/hsan-wifi/boot.c
+@@ -1956,6 +1956,9 @@
+ 		u8 *entry = scan + 320 + n_channels * 4;
+ 		bool needs_passive = !request->n_ssids || (chan->flags & IEEE80211_CHAN_NO_IR);
+ 
++		/* Scan VAP startup lacks a verified silent tuning sequence on DFS. */
++		if (chan->flags & IEEE80211_CHAN_RADAR)
++			continue;
+ 		if (chan->band != band || needs_passive != passive)
+ 			continue;
+ 		entry[0] = chan->hw_value;
+@@ -2255,6 +2258,13 @@
+ 	if (width < 0)
+ 		return width;
+ 	if (!band && width)
++		return -EOPNOTSUPP;
++	/* DFS availability does not establish in-service radar monitoring. */
++	err = cfg80211_chandef_dfs_required(wiphy, &settings->chandef,
++					    NL80211_IFTYPE_AP);
++	if (err < 0)
++		return err;
++	if (err > 0)
+ 		return -EOPNOTSUPP;
+ 	if (wifi->woe_selected && (!band || !settings->privacy))
+ 		return -EOPNOTSUPP;

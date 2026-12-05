@@ -22,6 +22,9 @@ Stage 6h–6m 推进主线静态 NAPT／IFC／WOE 转发：5 GHz HE80 双向各 
 
 Stage 6n–6o 实现标准 nftables 动态硬件流，并修正 RX BA 邮箱字序及普通流退役对站点重排状态的影响。5 GHz HE80 动态卸载连续三轮上行 274.356–296.403 Mb/s、下行 373.814–456.431 Mb/s；生命周期严格验收仍有一项命令消费条件待闭环。
 
+Stage 6p–6u 记录 HE80 性能对照、DFS 门控、雷达消息处理和 HE160 实验。Stage 6u open-3 在 AX211 上取得双向 2402 Mb/s 关联；open-4 验证软件雷达注入后的停发和同次启动内重新准入限制，真实雷达及跨重启停用期限仍待验收。
+
+- [Stage 6p–6u 性能与 HE160 实验](docs/stage6u-he160.md)
 - [Stage 6n–6o 动态卸载与实机结果](docs/stage6o-hw-offload.md)
 - [Stage 6h–6m 硬件转发进展与限制](docs/stage6m-hw-offload.md)
 - [Stage 6g 原厂 WOE 对照、WID 2007 与主线 IFC 预检](docs/stage6g-hw-offload.md)

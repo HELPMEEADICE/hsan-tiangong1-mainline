@@ -1,0 +1,12 @@
+diff --git a/drivers/net/wireless/hisilicon/hsan-wifi/boot.c b/drivers/net/wireless/hisilicon/hsan-wifi/boot.c
+--- a/drivers/net/wireless/hisilicon/hsan-wifi/boot.c
++++ b/drivers/net/wireless/hisilicon/hsan-wifi/boot.c
+@@ -2139,7 +2139,7 @@ static int tg1_factory_trim(struct tg1_wifi *wifi)
+ 			err = -EINVAL;
+ 			goto free;
+ 		}
+-		if (words == 1 || !get_unaligned_le32(command + 12))
++		if (words == 1 && !get_unaligned_le32(command + 12))
+ 			put_unaligned_le32(1, command + 268);
+ 	}
+ 	if (cursor && *strim(cursor)) {
