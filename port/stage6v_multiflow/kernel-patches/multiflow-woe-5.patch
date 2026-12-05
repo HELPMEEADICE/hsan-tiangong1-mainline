@@ -1,0 +1,5461 @@
+--- a/drivers/net/ethernet/hisilicon/hsan-pie.c
++++ b/drivers/net/ethernet/hisilicon/hsan-pie.c
+@@ -1863,6 +1863,41 @@
+ 	u32 policy[4];
+ };
+ 
++#define WOE_FLOW_PAIRS		64
++#define WOE_FLOW_STAT_FIRST	128
++#define WOE_FLOW_NHP_FIRST	32
++#define WOE_FLOW_L3IF_ROWS	27
++
++struct hsan_woe_napt_count {
++	u64 frames;
++	u64 octets;
++	u64 last_octets;
++	u32 last_frames;
++};
++
++struct hsan_woe_flow_dir {
++	struct hsan_woe_ipv4_tuple match;
++	struct hsan_woe_napt_count count;
++	u32 slot;
++	u32 inactive_key_word;
++	u8 l3if;
++	bool inserted;
++	bool nhp_written;
++};
++
++struct hsan_woe_flow {
++	u64 cookie;
++	struct hsan_woe_flow_dir dir[2];
++	u8 protocol;
++	bool uncertain;
++	bool live;
++};
++
++struct hsan_woe_l3if {
++	u32 mac[4];
++	unsigned int users;
++};
++
+ struct hsan_stage1 {
+ 	struct mutex lock;
+ 	void __iomem *ifc;
+@@ -1907,12 +1942,7 @@
+ 			u64 frames;
+ 			u64 octets;
+ 		} ifc_counts[2];
+-		struct {
+-			u64 frames;
+-			u64 octets;
+-			u64 last_octets;
+-			u32 last_frames;
+-		} napt_counts[2];
++		struct hsan_woe_napt_count napt_counts[2];
+ 		u32 slots[2];
+ 		unsigned long ifc_keys;
+ 		unsigned long ifc_stats_ready;
+@@ -1922,6 +1952,13 @@
+ 		bool rows_modified;
+ 		bool uncertain;
+ 	} woe;
++	struct hsan_woe_flow flows[WOE_FLOW_PAIRS];
++	struct hsan_woe_l3if l3if[WOE_FLOW_L3IF_ROWS];
++	DECLARE_BITMAP(flow_used, WOE_FLOW_PAIRS);
++	u8 flow_ingress_mac[2][ETH_ALEN];
++	unsigned long flow_ifc_actions;
++	bool flow_fault;
++	bool flow_resources;
+ };
+ 
+ static int hsan_stage1_init_napt(struct hsan_stage1 *test)
+@@ -2150,6 +2187,8 @@
+ #define NAPT_TEST_RESULT	0x090
+ #define NAPT_TEST_CMD_ERASE	0x0d4
+ #define NAPT_TEST_SLOT_AGE	0x0dc
++#define NAPT_TEST_AGE_CODE	GENMASK(2, 0)
++#define NAPT_TEST_SLOT_SRAM	BIT(19)
+ #define NAPT_TEST_ERASE_BUSY	BIT(31)
+ #define NAPT_TEST_ERASE_WRITE	BIT(30)
+ #define NAPT_TEST_ERASE_ERROR	BIT(29)
+@@ -2701,10 +2740,8 @@
+ 						   (words[1] >> 4);
+ }
+ 
+-static int hsan_woe_tcp_sample_napt(struct hsan_stage1 *test, unsigned int direction)
+-{
+-	void __iomem *row = test->napt + NAPT_TEST_STAT_BASE +
+-			    16 * (WOE_STATIC_STAT_FIRST + direction);
++static int hsan_woe_sample_napt(void __iomem *row, struct hsan_woe_napt_count *count)
++{
+ 	u32 frames, lower, upper;
+ 	u64 octets;
+ 	unsigned int retry;
+@@ -2721,13 +2758,21 @@
+ 		return -EAGAIN;
+ 
+ 	octets = (u64)upper << 32 | lower;
+-	test->woe.napt_counts[direction].frames +=
+-		frames - test->woe.napt_counts[direction].last_frames;
+-	test->woe.napt_counts[direction].octets +=
+-		(octets - test->woe.napt_counts[direction].last_octets) & GENMASK_ULL(39, 0);
+-	test->woe.napt_counts[direction].last_frames = frames;
+-	test->woe.napt_counts[direction].last_octets = octets;
++	count->frames +=
++		frames - count->last_frames;
++	count->octets +=
++		(octets - count->last_octets) & GENMASK_ULL(39, 0);
++	count->last_frames = frames;
++	count->last_octets = octets;
+ 	return 0;
++}
++
++static int hsan_woe_tcp_sample_napt(struct hsan_stage1 *test, unsigned int direction)
++{
++	void __iomem *row = test->napt + NAPT_TEST_STAT_BASE +
++			    16 * (WOE_STATIC_STAT_FIRST + direction);
++
++	return hsan_woe_sample_napt(row, &test->woe.napt_counts[direction]);
+ }
+ 
+ static int hsan_static_tcp_ifc(struct hsan_stage1 *test, unsigned int direction,
+@@ -2752,6 +2797,8 @@
+ 		return hsan_static_tcp_row_error(test, direction, "IFC stat ownership", stat,
+ 						 actual, empty, -EBUSY);
+ 	test->woe.rows_modified = true;
++	if (!test->woe.cookie)
++		set_bit(direction, &test->woe.ifc_stats_ready);
+ 	hsan_napt_test_write_row(stats, stats_row);
+ 	hsan_napt_test_read_row(stats, actual);
+ 	if (memcmp(stats_row, actual, sizeof(actual)))
+@@ -2782,6 +2829,8 @@
+ 							 actual, empty, -EBUSY);
+ 
+ 		/* The three unequal predicates preserve control and other Ethernet. */
++		if (!test->woe.cookie)
++			set_bit(offset, &test->flow_ifc_actions);
+ 		hsan_ifc_write_lookup(action, word0, word1, 0);
+ 		hsan_napt_test_read_row(action, actual);
+ 		if (actual[0] != word0 || actual[1] != word1)
+@@ -2806,13 +2855,74 @@
+ 	       (!actual[3] || actual[3] == BIT(3));
+ }
+ 
++static void hsan_woe_napt_command(const struct hsan_woe_ipv4_pair *pair,
++				  unsigned int direction, u8 nhp, u8 l3if,
++				  u8 stat, u32 words[19])
++{
++	const struct hsan_woe_ipv4_direction *rule = &pair->dir[direction];
++	const u8 ingress = direction ? HSAN_WOE_BAND1_PORT : HBMB_LAN2;
++	u32 command[19] = {
++		[0] = BIT(8) | BIT(16),
++		[1] = (l3if << 26) | (nhp << 17),
++		[2] = (ingress << 27) | BIT(26) | BIT(2),
++		[3] = (u32)be16_to_cpu(rule->match.dst_port) << 16 |
++		       be16_to_cpu(rule->match.src_port),
++		[4] = be32_to_cpu(rule->match.src_addr),
++		[8] = be32_to_cpu(rule->match.dst_addr),
++		[12] = (pair->protocol << 8) | 3,
++		[17] = BIT(8) | stat,
++	};
++
++	/*
++	 * PFE routing applies the IPv4 and L4 checksum edits. The stock NAPT
++	 * action has one L4 replacement field and a side selector.
++	 */
++	if (rule->edit.dst_port != rule->match.dst_port) {
++		command[1] |= (u32)be16_to_cpu(rule->edit.dst_port) << 1 | BIT(0);
++		command[2] |= BIT(12);
++	} else if (rule->edit.src_port != rule->match.src_port) {
++		command[1] |= (u32)be16_to_cpu(rule->edit.src_port) << 1 | BIT(0);
++	}
++
++	/* Wireless metadata follows the stock ARM packers. */
++	if (direction) {
++		command[14] = BIT(17) | (pair->pfe_vap << 9) | pair->woe_user;
++	} else {
++		command[15] = BIT(9) | pair->woe_user;
++		command[16] = 2;
++		command[17] |= 0x41008000;
++	}
++	if (pair->protocol == IPPROTO_UDP)
++		command[2] |= BIT(8);
++	memcpy(words, command, sizeof(command));
++}
++
++static int hsan_woe_napt_insert(struct hsan_stage1 *test, const u32 words[19],
++				u32 *value)
++{
++	unsigned int i;
++	int ret;
++
++	ret = hsan_napt_test_wait_idle(test);
++	if (ret)
++		return ret;
++	for (i = 0; i < ARRAY_SIZE(hsan_napt_test_staging); i++)
++		writel(words[hsan_napt_test_staging[i].word], test->napt + hsan_napt_test_staging[i].reg);
++	writel(words[0] | NAPT_TEST_INSERT_BUSY | BIT(0), test->napt + NAPT_TEST_CMD_INSERT);
++	ret = readl_poll_timeout(test->napt + NAPT_TEST_CMD_INSERT, *value,
++				 !(*value & NAPT_TEST_INSERT_BUSY), 1, 10000);
++	if (ret)
++		return ret;
++	*value = readl(test->napt + NAPT_TEST_RESULT);
++	return *value & NAPT_TEST_INSERT_OK ? 0 : -ENOSPC;
++}
++
+ static int hsan_woe_tcp_napt(struct hsan_stage1 *test,
+-			     const struct hsan_woe_tcp_pair *pair, unsigned int direction)
+-{
+-	const struct hsan_woe_tcp_direction *rule = &pair->dir[direction];
++			     const struct hsan_woe_ipv4_pair *pair, unsigned int direction)
++{
++	const struct hsan_woe_ipv4_direction *rule = &pair->dir[direction];
+ 	const u8 *dmac = rule->dst_mac;
+ 	const u8 *smac = rule->src_mac;
+-	const u8 ingress = direction ? HSAN_WOE_BAND1_PORT : HBMB_LAN2;
+ 	const u8 egress = direction ? HBMB_LAN2 : HSAN_WOE_BAND1_PORT;
+ 	const u8 nhp = WOE_STATIC_NHP_FIRST + direction;
+ 	const u8 l3if = WOE_STATIC_L3IF_FIRST + direction;
+@@ -2835,40 +2945,10 @@
+ 	void __iomem *mac_addr = test->napt_pub + NAPT_TEST_L3IF_MAC + 16 * l3if;
+ 	void __iomem *policy_addr = test->napt_pub + NAPT_TEST_L3IF_POLICY + 16 * l3if;
+ 	void __iomem *stat_addr = test->napt + NAPT_TEST_STAT_BASE + 16 * stat;
+-	u32 words[19] = {
+-		[0] = BIT(8) | BIT(16),
+-		[1] = (l3if << 26) | (nhp << 17),
+-		[2] = (ingress << 27) | BIT(26) | BIT(2),
+-		[3] = (u32)be16_to_cpu(rule->match.dst_port) << 16 |
+-		       be16_to_cpu(rule->match.src_port),
+-		[4] = be32_to_cpu(rule->match.src_addr),
+-		[8] = be32_to_cpu(rule->match.dst_addr),
+-		[12] = (IPPROTO_TCP << 8) | 3,
+-		[17] = BIT(8) | stat,
+-	};
+-	u32 actual[4], value;
+-	unsigned int i;
++	u32 words[19], actual[4], value = 0;
+ 	int ret;
+ 
+-	/*
+-	 * PFE routing applies the IPv4 and L4 checksum edits. The stock NAPT
+-	 * action has one L4 replacement field and a side selector.
+-	 */
+-	if (rule->edit.dst_port != rule->match.dst_port) {
+-		words[1] |= (u32)be16_to_cpu(rule->edit.dst_port) << 1 | BIT(0);
+-		words[2] |= BIT(12);
+-	} else if (rule->edit.src_port != rule->match.src_port) {
+-		words[1] |= (u32)be16_to_cpu(rule->edit.src_port) << 1 | BIT(0);
+-	}
+-
+-	/* Wireless metadata follows the stock ARM packers. */
+-	if (direction) {
+-		words[14] = BIT(17) | (pair->pfe_vap << 9) | pair->woe_user;
+-	} else {
+-		words[15] = BIT(9) | pair->woe_user;
+-		words[16] = 2;
+-		words[17] |= 0x41008000;
+-	}
++	hsan_woe_napt_command(pair, direction, nhp, l3if, stat, words);
+ 	hsan_napt_test_read_row(stat_addr, actual);
+ 	if (memcmp(actual, empty, sizeof(actual)))
+ 		return hsan_static_tcp_row_error(test, direction, "NAPT stat ownership", stat,
+@@ -2907,35 +2987,19 @@
+ 	memcpy(test->woe.actions[direction].nhp, nhp_row, sizeof(nhp_row));
+ 	memcpy(test->woe.actions[direction].mac, mac_row, sizeof(mac_row));
+ 	memcpy(test->woe.actions[direction].policy, policy_row, sizeof(policy_row));
+-	ret = hsan_napt_test_wait_idle(test);
+-	if (ret)
++	ret = hsan_woe_napt_insert(test, words, &value);
++	if (ret) {
++		test->woe.uncertain = ret != -ENOSPC;
+ 		return ret;
+-	for (i = 0; i < ARRAY_SIZE(hsan_napt_test_staging); i++)
+-		writel(words[hsan_napt_test_staging[i].word], test->napt + hsan_napt_test_staging[i].reg);
+-	writel(words[0] | NAPT_TEST_INSERT_BUSY | BIT(0), test->napt + NAPT_TEST_CMD_INSERT);
+-	ret = readl_poll_timeout(test->napt + NAPT_TEST_CMD_INSERT, value,
+-				 !(value & NAPT_TEST_INSERT_BUSY), 1, 10000);
+-	if (ret) {
+-		test->woe.uncertain = true;
+-		netdev_err(test->pie->ports[0]->ndev, "WOE static dir=%u NAPT insert timeout cmd=%08x\n",
+-			   direction, value);
+-		return ret;
+-	}
+-	value = readl(test->napt + NAPT_TEST_RESULT);
+-	if (!(value & NAPT_TEST_INSERT_OK)) {
+-		netdev_err(test->pie->ports[0]->ndev,
+-			   "WOE static dir=%u NAPT insert result=%08x w14..17=%08x/%08x/%08x/%08x\n",
+-			   direction, value, words[14], words[15], words[16], words[17]);
+-		return -EIO;
+ 	}
+ 	test->woe.slots[direction] = FIELD_GET(NAPT_TEST_SLOT, value);
+ 	set_bit(direction, &test->woe.napt_valid);
+ 	return 0;
+ }
+ 
+-static int hsan_static_tcp_erase(struct hsan_stage1 *test, u32 slot)
+-{
+-	u32 value;
++static int hsan_woe_napt_erase(struct hsan_stage1 *test, u32 slot, u32 inactive_key_word)
++{
++	u32 value, write_status, readback;
+ 	unsigned int offset;
+ 	int ret;
+ 
+@@ -2950,13 +3014,32 @@
+ 	writel(slot | NAPT_TEST_ERASE_BUSY | NAPT_TEST_ERASE_WRITE, test->napt + NAPT_TEST_CMD_ERASE);
+ 	ret = readl_poll_timeout(test->napt + NAPT_TEST_CMD_ERASE, value,
+ 				 !(value & NAPT_TEST_ERASE_BUSY), 1, 10000);
+-	if (ret || (value & NAPT_TEST_ERASE_ERROR))
++	if (ret || (value & NAPT_TEST_ERASE_ERROR)) {
++		netdev_err(test->pie->ports[0]->ndev,
++			   "WOE NAPT erase slot=%#x write=%#x errno=%d\n", slot, value, ret);
+ 		return ret ?: -EIO;
++	}
++	write_status = value;
+ 	writel(slot | NAPT_TEST_ERASE_BUSY, test->napt + NAPT_TEST_CMD_ERASE);
+ 	ret = readl_poll_timeout(test->napt + NAPT_TEST_CMD_ERASE, value,
+ 				 !(value & NAPT_TEST_ERASE_BUSY), 1, 10000);
+-	if (ret || (value & NAPT_TEST_ERASE_ERROR) || readl(test->napt + NAPT_TEST_SLOT_AGE))
++	readback = readl(test->napt + NAPT_TEST_SLOT_AGE);
++	/*
++	 * Indexed SRAM reads zero after delete. DDR can retain the ingress
++	 * and protocol bits of the old key word after clearing its age field.
++	 * Verify the exact inactive word belonging to this flow.
++	 */
++	if (ret || (value & NAPT_TEST_ERASE_ERROR) ||
++	    (readback && ((slot & NAPT_TEST_SLOT_SRAM) || readback != inactive_key_word))) {
++		netdev_err(test->pie->ports[0]->ndev,
++			   "WOE NAPT erase slot=%#x write=%#x read=%#x age=%#x errno=%d\n",
++			   slot, write_status, value, readback, ret);
+ 		return ret ?: -EIO;
++	}
++	if (readback)
++		netdev_info(test->pie->ports[0]->ndev,
++			    "WOE NAPT DDR retired slot=%#x write=%#x read=%#x inactive=%#x\n",
++			    slot, write_status, value, readback);
+ 	return 0;
+ }
+ 
+@@ -2994,7 +3077,7 @@
+ 			ret = err;
+ 	}
+ 	for_each_set_bit(i, &test->woe.napt_valid, ARRAY_SIZE(test->woe.slots)) {
+-		err = hsan_static_tcp_erase(test, test->woe.slots[i]);
++		err = hsan_woe_napt_erase(test, test->woe.slots[i], 0);
+ 		if (!err)
+ 			clear_bit(i, &test->woe.napt_valid);
+ 		else if (!ret)
+@@ -3034,7 +3117,8 @@
+ 
+ static bool hsan_woe_tcp_idle(const struct hsan_stage1 *test)
+ {
+-	return !test->woe.cookie && !test->woe.uncertain && !test->woe.slot0_changed &&
++	return bitmap_empty(test->flow_used, WOE_FLOW_PAIRS) && !test->flow_fault &&
++	       !test->woe.cookie && !test->woe.uncertain && !test->woe.slot0_changed &&
+ 	       !test->woe.ifc_keys && !test->woe.napt_valid && !test->napt_fault &&
+ 	       test->ifc_state == HSAN_STAGE1_IFC_PRISTINE &&
+ 	       test->napt_test_state == HSAN_NAPT_TEST_PRISTINE;
+@@ -3061,22 +3145,23 @@
+ }
+ EXPORT_SYMBOL_GPL(hsan_pie_woe_tcp_ready);
+ 
+-static bool hsan_woe_tcp_reverse(const struct hsan_woe_tcp_tuple *left,
+-				 const struct hsan_woe_tcp_tuple *right)
++static bool hsan_woe_tcp_reverse(const struct hsan_woe_ipv4_tuple *left,
++				 const struct hsan_woe_ipv4_tuple *right)
+ {
+ 	return left->src_addr == right->dst_addr && left->dst_addr == right->src_addr &&
+ 	       left->src_port == right->dst_port && left->dst_port == right->src_port;
+ }
+ 
+-static int hsan_woe_tcp_validate(const struct hsan_woe_tcp_pair *pair)
++static int hsan_woe_tcp_validate(const struct hsan_woe_ipv4_pair *pair)
+ {
+ 	unsigned int i;
+ 
+-	if (!pair->cookie || pair->woe_user || pair->pfe_vap || pair->tid)
++	if (!pair->cookie || pair->woe_user || pair->pfe_vap || pair->tid ||
++	    (pair->protocol != IPPROTO_TCP && pair->protocol != IPPROTO_UDP))
+ 		return -EOPNOTSUPP;
+ 	for (i = 0; i < ARRAY_SIZE(pair->dir); i++) {
+-		const struct hsan_woe_tcp_direction *rule = &pair->dir[i];
+-		const struct hsan_woe_tcp_direction *reverse = &pair->dir[i ^ 1];
++		const struct hsan_woe_ipv4_direction *rule = &pair->dir[i];
++		const struct hsan_woe_ipv4_direction *reverse = &pair->dir[i ^ 1];
+ 
+ 		if (!is_valid_ether_addr(rule->ingress_mac) || !is_valid_ether_addr(rule->src_mac) ||
+ 		    !is_valid_ether_addr(rule->dst_mac) ||
+@@ -3097,7 +3182,7 @@
+ 	return 0;
+ }
+ 
+-int hsan_pie_woe_tcp_add(const struct hsan_woe_tcp_pair *pair, bool *retirement_required,
++int hsan_pie_woe_tcp_add(const struct hsan_woe_ipv4_pair *pair, bool *retirement_required,
+ 			 int (*watchdog_ready)(void *), void *context)
+ {
+ 	struct hsan_stage1 *test;
+@@ -3195,7 +3280,7 @@
+ int hsan_pie_woe_static_tcp_add(const struct hsan_woe_static_tcp *flow,
+ 				int (*watchdog_ready)(void *), void *context)
+ {
+-	struct hsan_woe_tcp_pair pair = {};
++	struct hsan_woe_ipv4_pair pair = {};
+ 	bool retirement_required;
+ 
+ 	if (!flow || !flow->cookie || flow->woe_user || flow->pfe_vap || flow->tid ||
+@@ -3204,13 +3289,14 @@
+ 	    !is_valid_ether_addr(flow->lan_host) || !is_valid_ether_addr(flow->lan_router))
+ 		return -EINVAL;
+ 	pair.cookie = flow->cookie;
+-	pair.dir[0].match = (struct hsan_woe_tcp_tuple) {
++	pair.protocol = IPPROTO_TCP;
++	pair.dir[0].match = (struct hsan_woe_ipv4_tuple) {
+ 		.src_addr = cpu_to_be32(WOE_STATIC_LAN_IP),
+ 		.dst_addr = cpu_to_be32(WOE_STATIC_WLAN_IP),
+ 		.src_port = cpu_to_be16(WOE_STATIC_LAN_TCP),
+ 		.dst_port = cpu_to_be16(flow->sta_port),
+ 	};
+-	pair.dir[1].match = (struct hsan_woe_tcp_tuple) {
++	pair.dir[1].match = (struct hsan_woe_ipv4_tuple) {
+ 		.src_addr = pair.dir[0].match.dst_addr,
+ 		.dst_addr = pair.dir[0].match.src_addr,
+ 		.src_port = pair.dir[0].match.dst_port,
+@@ -3537,6 +3623,432 @@
+ 	seq_putc(m, '\n');
+ }
+ 
++static const u32 hsan_woe_l3if_policy[4] = { 0, BIT(19) | BIT(18) | BIT(12) | 1500 };
++
++static int hsan_woe_flow_get_l3if(struct hsan_stage1 *test,
++				   const struct hsan_woe_ipv4_direction *rule,
++				   struct hsan_woe_flow_dir *dir)
++{
++	const bool snat = rule->edit.src_addr != rule->match.src_addr;
++	const u32 row[4] = {
++		snat ? be32_to_cpu(rule->edit.src_addr) : 0,
++		get_unaligned_be32(rule->src_mac + 2),
++		get_unaligned_be16(rule->src_mac) | BIT(17) | (snat ? BIT(16) : 0),
++	};
++	unsigned int i, free = 0;
++	void __iomem *mac, *policy;
++	u32 actual[4];
++
++	for (i = 1; i < ARRAY_SIZE(test->l3if); i++) {
++		if (test->l3if[i].users) {
++			if (memcmp(test->l3if[i].mac, row, sizeof(row)))
++				continue;
++			test->l3if[i].users++;
++			dir->l3if = i;
++			return 0;
++		}
++		if (!free &&
++		    hsan_napt_test_row_empty(test->napt_pub + NAPT_TEST_L3IF_MAC + 16 * i) &&
++		    hsan_napt_test_row_empty(test->napt_pub + NAPT_TEST_L3IF_POLICY + 16 * i))
++			free = i;
++	}
++	if (!free)
++		return -ENOSPC;
++
++	dir->l3if = free;
++	test->l3if[free].users = 1;
++	memcpy(test->l3if[free].mac, row, sizeof(row));
++	policy = test->napt_pub + NAPT_TEST_L3IF_POLICY + 16 * free;
++	mac = test->napt_pub + NAPT_TEST_L3IF_MAC + 16 * free;
++	hsan_napt_test_write_row(policy, hsan_woe_l3if_policy);
++	hsan_napt_test_read_row(policy, actual);
++	if (!hsan_static_tcp_l3if_matches(actual, hsan_woe_l3if_policy))
++		return -EIO;
++	hsan_napt_test_write_row(mac, row);
++	hsan_napt_test_read_row(mac, actual);
++	if (!hsan_static_tcp_l3if_matches(actual, row))
++		return -EIO;
++	return 0;
++}
++
++static void hsan_woe_flow_put_l3if(struct hsan_stage1 *test, unsigned int index)
++{
++	const u32 zero[4] = {};
++
++	if (!index || --test->l3if[index].users)
++		return;
++	hsan_napt_test_write_row(test->napt_pub + NAPT_TEST_L3IF_MAC + 16 * index, zero);
++	hsan_napt_test_write_row(test->napt_pub + NAPT_TEST_L3IF_POLICY + 16 * index, zero);
++}
++
++static void __iomem *hsan_woe_flow_stat(struct hsan_stage1 *test, unsigned int id,
++					unsigned int direction)
++{
++	return test->napt + NAPT_TEST_STAT_BASE + 16 * (WOE_FLOW_STAT_FIRST + 2 * id + direction);
++}
++
++static int hsan_woe_flow_insert(struct hsan_stage1 *test, const struct hsan_woe_ipv4_pair *pair,
++				unsigned int id, unsigned int direction)
++{
++	struct hsan_woe_flow *flow = &test->flows[id];
++	struct hsan_woe_flow_dir *dir = &flow->dir[direction];
++	const struct hsan_woe_ipv4_direction *rule = &pair->dir[direction];
++	const bool dnat = rule->edit.dst_addr != rule->match.dst_addr;
++	const unsigned int nhp = WOE_FLOW_NHP_FIRST + 2 * id + direction;
++	const unsigned int stat = WOE_FLOW_STAT_FIRST + 2 * id + direction;
++	const unsigned int egress = direction ? HBMB_LAN2 : HSAN_WOE_BAND1_PORT;
++	const u8 *dmac = rule->dst_mac;
++	const u32 row[4] = {
++		dnat ? be32_to_cpu(rule->edit.dst_addr) : 0,
++		get_unaligned_be32(dmac + 2),
++		get_unaligned_be16(dmac) | BIT(17) | (dnat ? BIT(16) : 0) |
++		(egress << 20) | BIT(25), BIT(3),
++	};
++	void __iomem *next_hop = test->napt_pub + NAPT_TEST_NHP_BASE + 16 * nhp;
++	u32 words[19], result, actual[4];
++	unsigned int other, d;
++	int ret;
++
++	if (!hsan_napt_test_row_empty(hsan_woe_flow_stat(test, id, direction)) ||
++	    !hsan_napt_test_row_empty(next_hop))
++		return -EBUSY;
++	ret = hsan_woe_flow_get_l3if(test, rule, dir);
++	if (ret)
++		return ret;
++	dir->nhp_written = true;
++	hsan_napt_test_write_row(next_hop, row);
++	hsan_napt_test_read_row(next_hop, actual);
++	if (memcmp(row, actual, sizeof(row)))
++		return -EIO;
++
++	hsan_woe_napt_command(pair, direction, nhp, dir->l3if, stat, words);
++	ret = hsan_woe_napt_insert(test, words, &result);
++	if (ret) {
++		flow->uncertain = ret != -ENOSPC;
++		return ret;
++	}
++	dir->slot = FIELD_GET(NAPT_TEST_SLOT, result);
++	dir->inactive_key_word = words[2] & ~NAPT_TEST_AGE_CODE;
++	for_each_set_bit(other, test->flow_used, WOE_FLOW_PAIRS) {
++		for (d = 0; d < 2; d++) {
++			const struct hsan_woe_flow_dir *existing = &test->flows[other].dir[d];
++
++			if (existing->inserted && existing->slot == dir->slot) {
++				flow->uncertain = true;
++				return -EIO;
++			}
++		}
++	}
++	dir->inserted = true;
++	return 0;
++}
++
++static int hsan_woe_flow_clear_ifc(struct hsan_stage1 *test)
++{
++	const u32 zero[4] = {};
++	unsigned int i;
++	int ret;
++
++	ret = hsan_static_tcp_retire(test);
++	if (ret)
++		return ret;
++	for_each_set_bit(i, &test->flow_ifc_actions, 2 * WOE_STATIC_IFC_PER_DIR)
++		hsan_ifc_write_lookup(test->ifc + STAGE1_IFC_ACTION + 32 * (WOE_STATIC_IFC_FIRST + i),
++				      0, 0, 0);
++	for_each_set_bit(i, &test->woe.ifc_stats_ready, 2)
++		hsan_napt_test_write_row(test->ifc + STAGE1_IFC_STATS +
++					 16 * (WOE_STATIC_STAT_FIRST + i), zero);
++	test->flow_ifc_actions = 0;
++	test->woe.ifc_stats_ready = 0;
++	test->woe.rows_modified = false;
++	return 0;
++}
++
++static int hsan_woe_flow_retire(struct hsan_stage1 *test, unsigned int id)
++{
++	struct hsan_woe_flow *flow = &test->flows[id];
++	const u32 zero[4] = {};
++	unsigned int i;
++	int err, ret = 0;
++
++	lockdep_assert_held(&test->lock);
++	flow->live = false;
++	for (i = 0; i < ARRAY_SIZE(flow->dir); i++) {
++		struct hsan_woe_flow_dir *dir = &flow->dir[i];
++
++		if (!dir->inserted)
++			continue;
++		err = hsan_woe_napt_erase(test, dir->slot, dir->inactive_key_word);
++		if (err) {
++			ret = err;
++			continue;
++		}
++		dir->inserted = false;
++	}
++	if (bitmap_weight(test->flow_used, WOE_FLOW_PAIRS) == 1) {
++		err = hsan_woe_flow_clear_ifc(test);
++		if (err)
++			ret = err;
++	}
++	if (ret || flow->uncertain) {
++		test->flow_fault = true;
++		/* Restore the CPU trap while retaining any unconfirmed hardware rows. */
++		if (test->woe.slot0_changed && !hsan_static_tcp_slot0(test, WOE_STATIC_CPU_PORTS))
++			test->woe.slot0_changed = false;
++		return ret ?: -EIO;
++	}
++
++	/* The erase command and a zero-age read complete before action reuse. */
++	for (i = 0; i < ARRAY_SIZE(flow->dir); i++) {
++		struct hsan_woe_flow_dir *dir = &flow->dir[i];
++		unsigned int nhp = WOE_FLOW_NHP_FIRST + 2 * id + i;
++
++		if (dir->nhp_written) {
++			void __iomem *stat = hsan_woe_flow_stat(test, id, i);
++
++			if (!hsan_woe_sample_napt(stat, &dir->count))
++				netdev_info(test->pie->ports[0]->ndev,
++					    "WOE_FLOW_RETIRED cookie=%llu direction=%u slot=%#x frames=%llu raw_octets=%llu\n",
++					    flow->cookie, i, dir->slot, dir->count.frames, dir->count.octets);
++			hsan_napt_test_write_row(stat, zero);
++			hsan_napt_test_write_row(test->napt_pub + NAPT_TEST_NHP_BASE + 16 * nhp, zero);
++		}
++		hsan_woe_flow_put_l3if(test, dir->l3if);
++	}
++	clear_bit(id, test->flow_used);
++	memset(flow, 0, sizeof(*flow));
++	return 0;
++}
++
++static int hsan_woe_flow_reserve(struct hsan_stage1 *test,
++				const struct hsan_woe_ipv4_pair *pair)
++{
++	unsigned int id, direction;
++
++	for_each_set_bit(id, test->flow_used, WOE_FLOW_PAIRS) {
++		const struct hsan_woe_flow *flow = &test->flows[id];
++
++		if (flow->cookie == pair->cookie)
++			return -EEXIST;
++		if (flow->protocol != pair->protocol)
++			continue;
++		/* The NAPT ingress port is fixed by direction. The edit is not a key. */
++		for (direction = 0; direction < ARRAY_SIZE(flow->dir); direction++)
++			if (!memcmp(&flow->dir[direction].match, &pair->dir[direction].match,
++				    sizeof(flow->dir[direction].match)))
++				return -EEXIST;
++	}
++	id = find_first_zero_bit(test->flow_used, WOE_FLOW_PAIRS);
++	return id < WOE_FLOW_PAIRS ? id : -ENOSPC;
++}
++
++int hsan_pie_woe_flow_add(const struct hsan_woe_ipv4_pair *pair, bool *owned,
++			  int (*watchdog_ready)(void *), void *context)
++{
++	struct hsan_woe_flow *flow;
++	struct hsan_stage1 *test;
++	struct hsan_pie *priv;
++	unsigned int i;
++	bool first;
++	int id, ret;
++
++	*owned = false;
++	ret = hsan_woe_tcp_validate(pair);
++	if (ret)
++		return ret;
++	mutex_lock(&hsan_woe_pie_lock);
++	ret = -ENODEV;
++	if (!hsan_woe_pie)
++		goto unlock_owner;
++	priv = platform_get_drvdata(hsan_woe_pie);
++	test = priv->woe_test;
++	if (!test || !test->flow_resources || !rcu_access_pointer(priv->woe_rx) ||
++	    READ_ONCE(priv->woe_ft_fault) ||
++	    !netif_running(priv->ports[0]->ndev) || !netif_carrier_ok(priv->ports[0]->ndev))
++		goto unlock_owner;
++	mutex_lock(&test->lock);
++	first = bitmap_empty(test->flow_used, WOE_FLOW_PAIRS);
++	ret = -EBUSY;
++	if (test->flow_fault || test->napt_fault || (first && !hsan_woe_tcp_idle(test)))
++		goto unlock_test;
++	ret = hsan_woe_flow_reserve(test, pair);
++	if (ret < 0)
++		goto unlock_test;
++	id = ret;
++	ret = watchdog_ready(context);
++	if (ret)
++		goto unlock_test;
++
++	if (first) {
++		ret = -EIO;
++		if (readl(test->ifc + STAGE1_IFC_SELECTOR) != STAGE1_IFC_SELECTOR_MAINLINE ||
++		    readl(test->ifc + STAGE1_IFC_ACTION) != STAGE1_IFC_CPU_TRAP)
++			goto unlock_test;
++		ret = hsan_stage1_init_napt(test);
++		if (!ret)
++			ret = hsan_napt_test_lookup_init(test);
++		if (!ret)
++			ret = hsan_napt_test_engine_init(test);
++		if (ret)
++			goto unlock_test;
++		memset(test->woe.ifc_counts, 0, sizeof(test->woe.ifc_counts));
++	} else {
++		for (i = 0; i < ARRAY_SIZE(pair->dir); i++)
++			if (!ether_addr_equal(test->flow_ingress_mac[i], pair->dir[i].ingress_mac)) {
++				ret = -EOPNOTSUPP;
++				goto unlock_test;
++			}
++	}
++
++	flow = &test->flows[id];
++	flow->cookie = pair->cookie;
++	flow->protocol = pair->protocol;
++	set_bit(id, test->flow_used);
++	for (i = 0; i < ARRAY_SIZE(pair->dir); i++) {
++		flow->dir[i].match = pair->dir[i].match;
++		ret = hsan_woe_flow_insert(test, pair, id, i);
++		if (ret)
++			goto rollback;
++	}
++	if (first) {
++		for (i = 0; i < ARRAY_SIZE(pair->dir); i++) {
++			ether_addr_copy(test->flow_ingress_mac[i], pair->dir[i].ingress_mac);
++			ret = hsan_static_tcp_ifc(test, i, test->flow_ingress_mac[i]);
++			if (ret)
++				goto rollback;
++		}
++		test->woe.slot0_changed = true;
++		ret = hsan_static_tcp_slot0(test, WOE_STATIC_CPU_PORTS &
++					    ~BIT(HBMB_LAN2) & ~BIT(HSAN_WOE_BAND1_PORT));
++		if (ret)
++			goto rollback;
++	}
++	flow->live = true;
++	*owned = true;
++	netdev_info(priv->ports[0]->ndev, "WOE_FLOW cookie=%llu id=%d protocol=%u slots=%#x/%#x\n",
++		    flow->cookie, id, flow->protocol, flow->dir[0].slot, flow->dir[1].slot);
++	goto unlock_test;
++
++rollback:
++	*owned = hsan_woe_flow_retire(test, id) != 0;
++	if (ret != -ENOSPC || *owned)
++		netdev_err(priv->ports[0]->ndev, "WOE_FLOW cookie=%llu id=%d direction=%u err=%d retained=%u\n",
++			   pair->cookie, id, i, ret, *owned);
++unlock_test:
++	mutex_unlock(&test->lock);
++unlock_owner:
++	mutex_unlock(&hsan_woe_pie_lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(hsan_pie_woe_flow_add);
++
++int hsan_pie_woe_flow_remove(u64 cookie, int (*watchdog_ready)(void *), void *context)
++{
++	struct hsan_stage1 *test;
++	struct hsan_pie *priv;
++	unsigned int id;
++	int ret = -ENODEV;
++
++	mutex_lock(&hsan_woe_pie_lock);
++	if (!hsan_woe_pie)
++		goto unlock_owner;
++	priv = platform_get_drvdata(hsan_woe_pie);
++	test = priv->woe_test;
++	if (!test)
++		goto unlock_owner;
++	mutex_lock(&test->lock);
++	ret = -ENOENT;
++	for_each_set_bit(id, test->flow_used, WOE_FLOW_PAIRS) {
++		if (test->flows[id].cookie != cookie)
++			continue;
++		ret = watchdog_ready(context);
++		if (!ret)
++			ret = hsan_woe_flow_retire(test, id);
++		break;
++	}
++	mutex_unlock(&test->lock);
++unlock_owner:
++	mutex_unlock(&hsan_woe_pie_lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(hsan_pie_woe_flow_remove);
++
++int hsan_pie_woe_flow_stats(u64 cookie, unsigned int direction, u64 *packets, u64 *bytes,
++			    int (*watchdog_ready)(void *), void *context)
++{
++	struct hsan_stage1 *test;
++	struct hsan_pie *priv;
++	unsigned int id;
++	int ret = -ENODEV;
++
++	if (direction >= 2)
++		return -EINVAL;
++	mutex_lock(&hsan_woe_pie_lock);
++	if (!hsan_woe_pie)
++		goto unlock_owner;
++	priv = platform_get_drvdata(hsan_woe_pie);
++	test = priv->woe_test;
++	if (!test)
++		goto unlock_owner;
++	mutex_lock(&test->lock);
++	ret = -ENOENT;
++	for_each_set_bit(id, test->flow_used, WOE_FLOW_PAIRS) {
++		struct hsan_woe_flow *flow = &test->flows[id];
++		struct hsan_woe_napt_count *count = &flow->dir[direction].count;
++
++		if (flow->cookie != cookie || !flow->live || test->flow_fault)
++			continue;
++		ret = watchdog_ready(context);
++		if (!ret)
++			ret = hsan_woe_sample_napt(hsan_woe_flow_stat(test, id, direction), count);
++		if (!ret) {
++			*packets = count->frames;
++			*bytes = count->octets;
++		}
++		break;
++	}
++	mutex_unlock(&test->lock);
++unlock_owner:
++	mutex_unlock(&hsan_woe_pie_lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(hsan_pie_woe_flow_stats);
++
++static void hsan_woe_flow_show(struct seq_file *m, struct hsan_stage1 *test)
++{
++	unsigned int id, i;
++
++	seq_printf(m, "WOE_FLOW_TABLE used=%u capacity=%u ifc_keys=%#lx slot0=%u fault=%u\n",
++		   bitmap_weight(test->flow_used, WOE_FLOW_PAIRS), WOE_FLOW_PAIRS,
++		   test->woe.ifc_keys, test->woe.slot0_changed, test->flow_fault);
++	if (bitmap_empty(test->flow_used, WOE_FLOW_PAIRS))
++		return;
++	for (i = 0; i < 2; i++) {
++		hsan_static_tcp_sample_ifc(test, i);
++		seq_printf(m, "WOE_IFC direction=%u frames=%llu raw_octets=%llu\n", i,
++			   test->woe.ifc_counts[i].frames, test->woe.ifc_counts[i].octets);
++	}
++	for_each_set_bit(id, test->flow_used, WOE_FLOW_PAIRS) {
++		struct hsan_woe_flow *flow = &test->flows[id];
++
++		for (i = 0; i < ARRAY_SIZE(flow->dir); i++) {
++			struct hsan_woe_flow_dir *dir = &flow->dir[i];
++			int ret = -ENOENT;
++
++			if (dir->inserted)
++				ret = hsan_woe_sample_napt(hsan_woe_flow_stat(test, id, i), &dir->count);
++			seq_printf(m,
++				   "WOE_FLOW cookie=%llu id=%u proto=%u direction=%u src=%pI4:%u dst=%pI4:%u slot=%#x stat=%u valid=%u frames=%llu raw_octets=%llu err=%d\n",
++				   flow->cookie, id, flow->protocol, i,
++				   &dir->match.src_addr, be16_to_cpu(dir->match.src_port),
++				   &dir->match.dst_addr, be16_to_cpu(dir->match.dst_port),
++				   dir->slot, WOE_FLOW_STAT_FIRST + 2 * id + i, dir->inserted,
++				   dir->count.frames, dir->count.octets, ret);
++		}
++	}
++}
++
++
+ static void hsan_napt_test_show(struct seq_file *m, struct hsan_stage1 *test)
+ {
+ 	static const char * const names[] = {
+@@ -3555,7 +4067,9 @@
+ 
+ 	if (!test->napt_pub)
+ 		return;
+-	if (test->woe.cookie || test->woe.retired_cookie) {
++	hsan_woe_flow_show(m, test);
++	if ((test->woe.cookie || test->woe.retired_cookie) &&
++	    bitmap_empty(test->flow_used, WOE_FLOW_PAIRS)) {
+ 		seq_printf(m, "WOE_STATIC cookie=%llu ifc_keys=%#lx napt_valid=%#lx slot0=%u uncertain=%u\n",
+ 			   test->woe.cookie ?: test->woe.retired_cookie, test->woe.ifc_keys, test->woe.napt_valid,
+ 			   test->woe.slot0_changed, test->woe.uncertain);
+@@ -3712,7 +4226,7 @@
+ 	if (loop_cmd)
+ 		rtnl_lock();
+ 	mutex_lock(&test->lock);
+-	if (test->woe.cookie) {
++	if (test->woe.cookie || test->flow_fault || !bitmap_empty(test->flow_used, WOE_FLOW_PAIRS)) {
+ 		ret = -EBUSY;
+ 		goto unlock;
+ 	}
+@@ -3861,6 +4375,9 @@
+ 		if (IS_ERR(test->napt_pub))
+ 			test->napt_pub = NULL;
+ 	}
++	test->flow_resources = test->napt_pub &&
++		resource_size(napt_regs) >= NAPT_TEST_STAT_BASE + 16 * (WOE_FLOW_STAT_FIRST + 2 * WOE_FLOW_PAIRS) &&
++		resource_size(pub_regs) >= NAPT_TEST_NHP_BASE + 16 * (WOE_FLOW_NHP_FIRST + 2 * WOE_FLOW_PAIRS);
+ 	test->napt_l3_diag = hsan_stage1_map_optional(pdev, "l3-diag-counts", 0x5c);
+ 	if (test->napt_l3_diag)
+ 		test->napt_l3_count = test->napt_l3_diag + 0x14;
+--- a/drivers/net/wireless/hisilicon/hsan-wifi/woe-owner.c
++++ b/drivers/net/wireless/hisilicon/hsan-wifi/woe-owner.c
+@@ -1,2232 +1,2232 @@
+-// SPDX-License-Identifier: GPL-2.0-only
+-#include <linux/bitops.h>
+-#include <linux/bitfield.h>
+-#include <linux/delay.h>
+-#include <linux/device.h>
+-#include <linux/etherdevice.h>
+-#include <linux/firmware.h>
+-#include <linux/hsan-woe-static.h>
+-#include <linux/hsan-woe.h>
+-#include <linux/in.h>
+-#include <linux/interrupt.h>
+-#include <linux/io.h>
+-#include <linux/iopoll.h>
+-#include <linux/ktime.h>
+-#include <linux/module.h>
+-#include <linux/mutex.h>
+-#include <linux/of_address.h>
+-#include <linux/platform_device.h>
+-#include <linux/random.h>
+-#include <linux/rcupdate.h>
+-#include <linux/slab.h>
+-#include <linux/skbuff.h>
+-#include <linux/swab.h>
+-#include <linux/unaligned.h>
+-#include <linux/vmalloc.h>
+-#include <linux/workqueue.h>
+-
+-#include "hsan-fermion-prepare.h"
+-#include "hsan-fermion-reloc.h"
+-#include "hsan-fermion-start.h"
+-#include "hsan-woe-cop-mailbox.h"
+-#include "hsan-woe-flush.h"
+-#include "hsan-woe-pool-canary.h"
+-#include "hsan-woe-ring.h"
+-#include "hsan-woe-tx.h"
+-#include "woe-station.h"
+-
+-#if IS_BUILTIN(CONFIG_HSAN_TG1_WIFI) && IS_BUILTIN(CONFIG_NF_FLOW_TABLE)
+-#include "hsan-flow-rule.h"
+-#include "hsan-ft.h"
+-#endif
+-
+-#define HBMB_WOE_FIRMWARE	"hsan/fermion-woe.bin"
+-#define HBMB_LSW_CRG_STATUS	0x14980024
+-#define HBMB_WATCHDOG		0x10128000
+-#define HBMB_WATCHDOG_MIN_COUNT	0x72000000
+-#define QUARK_SCRATCH0		0x0630
+-#define QUARK_SCRATCH1		0x0634
+-#define QUARK_IRQ_STATUS	0x0700
+-#define QUARK_IRQ_ENABLE	0x0704
+-#define QUARK_IRQ_ENABLE_LO	0x0824
+-#define QUARK_IRQ_ENABLE_HI	0x0854
+-#define QUARK_COLD_STATUS	0x000c7fff
+-#define QUARK_THREAD_WAIT_MASK	0x000c7fff
+-#define QUARK_REFILL_WAIT	0x000814fe
+-#define WOE_MAC_BA_PRODUCER	0x44504
+-#define WOE_MAC_BA_CONSUMER	0x44088
+-#define WOE_MQOE_TIMEOUT_STATUS	0x800
+-#define WOE_MQOE_TIMEOUT_MASK	0x808
+-#define WOE_MQOE_TIMEOUT_BIT	BIT(0)
+-#define WOE_SCHED_BATCH		5
+-#define WOE_SCHED_MAX_BATCHES	64
+-#define WOE_SCHED_BAND1		1
+-#define WOE_SCHED_AP_VAP	2
+-#define WOE_SCHED_N2H_TX_BA	0x10
+-#define WOE_SCHED_N2H_HAVE_DATA	0x11
+-#define WOE_SCHED_TXQ_TABLE	1033
+-#define WOE_SCHED_TXQ_ACTIVE	0x10
+-#define WOE_SCHED_REARM_BAND1	0x000c0100
+-#define WOE_SCHED_FEEDBACK_VALID BIT(0)
+-#define WOE_SCHED_FEEDBACK_STATE GENMASK(19, 16)
+-#define WOE_SCHED_FEEDBACK_BAND	GENMASK(21, 20)
+-#define WOE_SCHED_FEEDBACK_VAP	GENMASK(27, 22)
+-#define WOE_CANARY_PHASE	BIT(15)
+-#define WOE_CANARY_BA_PEER	GENMASK(11, 0)
+-#define WOE_CANARY_BA_TID	GENMASK(15, 12)
+-#define WOE_CANARY_WAIT_MS	500
+-#define WOE_REUSE_LINK_TABLE	777
+-#define WOE_REUSE_USER_TABLE	778
+-#define WOE_REUSE_TX_PN_TABLE	780
+-#define WOE_REUSE_TX_SEQ_TABLE	781
+-#define WOE_REUSE_REORDER_TABLE	789
+-#define WOE_REUSE_BLOCKED_LINK	0xa8000100
+-#define WOE_REUSE_CLEAR_RX_PN	0x000e0000
+-#define WOE_REUSE_N2H_LIMIT	64
+-
+-struct hsan_woe_canary_arm {
+-	struct hsan_woe_retire_sample before;
+-	u64 cookie;
+-	u32 generation;
+-	u16 peer;
+-	u16 link;
+-	u8 mac[ETH_ALEN];
+-};
+-
+-struct hsan_woe_reconnect {
+-	u64 cookie;
+-	u32 generation;
+-	u16 ba_cursor;
+-	u16 msdu_producer[HSAN_WOE_TIDS];
+-	bool generic;
+-	bool waiting_fw_delete;
+-};
+-
+-#if IS_BUILTIN(CONFIG_HSAN_TG1_WIFI) && IS_BUILTIN(CONFIG_NF_FLOW_TABLE)
+-struct hsan_ft_hw_flow {
+-	u64 cookie;
+-	u64 packets[2];
+-	u64 bytes[2];
+-	u32 generation;
+-	u8 first_direction;
+-};
+-
+-static const struct hsan_ft_backend hsan_woe_ft_backend;
+-#endif
+-
+-struct hsan_woe {
+-	struct device *wlan;
+-	void __iomem *watchdog;
+-	void __iomem *pfe_vap;
+-	struct hsan_fermion_imem imem;
+-	struct hsan_woe_region sram;
+-	struct hsan_woe_region ddr;
+-	struct hsan_woe_pool pool;
+-	struct hsan_woe_rings rings;
+-	struct hsan_woe_cop_mailbox cop;
+-	struct hsan_woe_mailbox mailbox;
+-	struct hsan_woe_station station;
+-	hsan_woe_receive_t receive;
+-	int (*schedule_notify)(void *context, u16 peer, u8 tid);
+-	void (*tx_ba_request)(void *context, u16 peer, u32 ptk_generation, u8 tid);
+-	void *rx_context;
+-	void __iomem *schedule_request;
+-	struct work_struct schedule_work;
+-	struct work_struct feedback_work;
+-	int mqoe_irq;
+-	unsigned int schedule_batches;
+-	u32 schedule_irqs;
+-	u32 schedule_messages;
+-	u32 schedule_tx_ba;
+-	u32 schedule_wakes;
+-	u32 schedule_rearms;
+-	u32 schedule_idle_acks;
+-	u32 schedule_ignored;
+-	u64 static_cookie;
+-	u32 static_ptk_generation;
+-	struct hsan_woe_canary_arm canary;
+-	struct hsan_woe_reconnect reconnect;
+-	u32 retired_generation;
+-	u32 rekey_generation;
+-	bool rekey_verified;
+-	bool static_used;
+-	bool reused_station;
+-#if IS_BUILTIN(CONFIG_HSAN_TG1_WIFI) && IS_BUILTIN(CONFIG_NF_FLOW_TABLE)
+-	struct hsan_ft ft;
+-	struct hsan_ft_hw_flow ft_hw;
+-	struct net_device *ft_wlan;
+-	bool ft_initialized;
+-	bool ft_wlan_closed;
+-	bool ft_lan_closed;
+-#endif
+-	u32 rx_samples;
+-	u32 rx_ethernet_samples;
+-	bool running;
+-	bool host_verified;
+-	bool mailbox_verified;
+-	bool station_used;
+-	bool ap_bound;
+-	bool scheduler_online;
+-	bool schedule_rearm_pending;
+-	bool quarantined;
+-};
+-
+-static DEFINE_MUTEX(woe_lock);
+-static DEFINE_MUTEX(woe_cop_lock);
+-static struct hsan_woe woe;
+-
+-static irqreturn_t hsan_woe_schedule_irq(int irq, void *context);
+-static void hsan_woe_schedule_work(struct work_struct *work);
+-static void hsan_woe_feedback_work(struct work_struct *work);
+-static void hsan_woe_scheduler_stop(struct hsan_woe *owner);
+-static int hsan_woe_msg_high(struct hsan_woe *owner, u32 command,
+-			     const u32 payload[HSAN_WOE_TIDS]);
+-static int hsan_woe_clear_words(u16 id, unsigned int byte_offset, unsigned int count);
+-
+-/* The serial qualification feeds through dw_wdt before every operation. */
+-static int hsan_woe_watchdog_ready(void *context)
+-{
+-	struct hsan_woe *owner = context;
+-	u32 control = readl(owner->watchdog);
+-	u32 timeout = readl(owner->watchdog + 4);
+-	u32 count = readl(owner->watchdog + 8);
+-
+-	if (!(control & BIT(0)) || timeout != 0xf ||
+-	    count < HBMB_WATCHDOG_MIN_COUNT || count > BIT(31)) {
+-		dev_err(owner->wlan, "WOE watchdog gate CR=%#x TORR=%#x CCVR=%#x\n",
+-			control, timeout, count);
+-		return -EAGAIN;
+-	}
+-	return 0;
+-}
+-
+-static int hsan_woe_map(struct hsan_woe *owner, void __iomem *wlan_regs)
+-{
+-	struct device *dev = owner->wlan;
+-	struct platform_device *pdev = to_platform_device(dev);
+-	struct device_node *node;
+-	struct resource ddr, *sram;
+-	int ret;
+-
+-	node = of_parse_phandle(dev->of_node, "hisilicon,woe-memory-region", 0);
+-	if (!node)
+-		return -ENODEV;
+-	ret = of_address_to_resource(node, 0, &ddr);
+-	if (!ret && !of_property_present(node, "no-map"))
+-		ret = -EINVAL;
+-	of_node_put(node);
+-	if (ret)
+-		return ret;
+-	if (ddr.start != 0x99800000 || resource_size(&ddr) != 0x400000)
+-		return -EINVAL;
+-	sram = platform_get_resource_byname(pdev, IORESOURCE_MEM, "cop-sram");
+-	if (!sram || sram->start != 0x17500000 || resource_size(sram) != 0x25800)
+-		return -EINVAL;
+-
+-	owner->ddr = (struct hsan_woe_region) {
+-		.base = devm_ioremap(dev, ddr.start, resource_size(&ddr)),
+-		.physical = ddr.start,
+-		.length = resource_size(&ddr),
+-	};
+-	owner->sram = (struct hsan_woe_region) {
+-		.base = devm_ioremap_resource(dev, sram),
+-		.physical = sram->start,
+-		.length = resource_size(sram),
+-	};
+-	owner->watchdog = devm_ioremap(dev, HBMB_WATCHDOG, 12);
+-	owner->imem.lsw_crg = devm_ioremap(dev, HBMB_LSW_CRG_STATUS, 8);
+-	if (!owner->ddr.base || !owner->watchdog || !owner->imem.lsw_crg)
+-		return -ENOMEM;
+-	if (IS_ERR(owner->sram.base))
+-		return PTR_ERR(owner->sram.base);
+-
+-	owner->imem.quark_regs = devm_platform_ioremap_resource_byname(pdev, "quark");
+-	if (IS_ERR(owner->imem.quark_regs))
+-		return PTR_ERR(owner->imem.quark_regs);
+-	owner->imem.quark_mem = devm_platform_ioremap_resource_byname(pdev, "quark-imem");
+-	if (IS_ERR(owner->imem.quark_mem))
+-		return PTR_ERR(owner->imem.quark_mem);
+-	owner->rings.cop_regs = devm_platform_ioremap_resource_byname(pdev, "cop");
+-	if (IS_ERR(owner->rings.cop_regs))
+-		return PTR_ERR(owner->rings.cop_regs);
+-	owner->rings.mqoe_regs = devm_platform_ioremap_resource_byname(pdev, "mqoe");
+-	if (IS_ERR(owner->rings.mqoe_regs))
+-		return PTR_ERR(owner->rings.mqoe_regs);
+-	owner->rings.eps_map = devm_platform_ioremap_resource_byname(pdev, "woe-eps");
+-	if (IS_ERR(owner->rings.eps_map))
+-		return PTR_ERR(owner->rings.eps_map);
+-	owner->rings.pub = devm_platform_ioremap_resource_byname(pdev, "woe-pub");
+-	if (IS_ERR(owner->rings.pub))
+-		return PTR_ERR(owner->rings.pub);
+-	owner->pfe_vap = devm_platform_ioremap_resource_byname(pdev, "woe-vap");
+-	if (IS_ERR(owner->pfe_vap))
+-		return PTR_ERR(owner->pfe_vap);
+-
+-	owner->pool.owner_lock = &woe_lock;
+-	owner->imem.owner_lock = &woe_lock;
+-	owner->imem.watchdog_ready = hsan_woe_watchdog_ready;
+-	owner->imem.watchdog_context = owner;
+-	owner->rings.pool = &owner->pool;
+-	owner->rings.wlan_regs = wlan_regs;
+-	owner->rings.watchdog_ready = hsan_woe_watchdog_ready;
+-	owner->rings.watchdog_context = owner;
+-	return 0;
+-}
+-
+-static int hsan_woe_request_mqoe_irq(struct hsan_woe *owner)
+-{
+-	struct platform_device *pdev = to_platform_device(owner->wlan);
+-	int irq;
+-
+-	irq = platform_get_irq_byname(pdev, "woe-mqoe");
+-	if (irq < 0)
+-		return irq;
+-	owner->mqoe_irq = irq;
+-	INIT_WORK(&owner->schedule_work, hsan_woe_schedule_work);
+-	INIT_WORK(&owner->feedback_work, hsan_woe_feedback_work);
+-	return devm_request_threaded_irq(&pdev->dev, irq, NULL, hsan_woe_schedule_irq,
+-					 IRQF_ONESHOT | IRQF_NO_AUTOEN, "hsan-woe-mqoe", owner);
+-}
+-
+-static int hsan_woe_quark_cold(void *context)
+-{
+-	struct hsan_woe *owner = context;
+-	struct hsan_fermion_imem_status status;
+-	unsigned int thread;
+-	int ret;
+-
+-	ret = hsan_fermion_imem_snapshot(&owner->imem, &status);
+-	if (ret)
+-		return ret;
+-	if (!status.threads_sampled ||
+-	    readl(owner->imem.quark_regs + QUARK_SCRATCH1))
+-		return -EBUSY;
+-	for (thread = 0; thread < HSAN_FERMION_THREADS; thread++)
+-		if (status.status[thread] != QUARK_COLD_STATUS || status.pc[thread])
+-			return -EBUSY;
+-	return 0;
+-}
+-
+-static int hsan_woe_launch_ready(void *context)
+-{
+-	struct hsan_woe *owner = context;
+-	int ret = hsan_woe_quark_cold(owner);
+-
+-	return ret ? ret : hsan_woe_ring_verify(&owner->rings);
+-}
+-
+-static int hsan_woe_load_imem(struct hsan_woe *owner, u8 *image,
+-			     const struct hsan_fermion_symbol_map *symbols)
+-{
+-	unsigned int offset;
+-	int ret;
+-
+-	ret = hsan_fermion_relocate(image, HSAN_FERMION_WOE_IMEM_BYTES, symbols);
+-	if (ret)
+-		return ret;
+-	ret = hsan_fermion_verify_imem(image, HSAN_FERMION_WOE_IMEM_BYTES);
+-	if (ret)
+-		return ret;
+-	ret = hsan_woe_quark_cold(owner);
+-	if (ret)
+-		return ret;
+-
+-	for (offset = 0; offset < HSAN_FERMION_WOE_IMEM_BYTES; offset += sizeof(u32))
+-		writel_relaxed(get_unaligned_be32(image + offset), owner->imem.quark_mem + offset);
+-	wmb();
+-	for (offset = 0; offset < HSAN_FERMION_WOE_IMEM_BYTES; offset += sizeof(u32)) {
+-		u32 expected = get_unaligned_be32(image + offset);
+-		u32 observed = readl(owner->imem.quark_mem + offset);
+-
+-		if (offset % 32 == 28)
+-			expected &= ~GENMASK(8, 0);
+-		if (observed != expected) {
+-			dev_err(owner->wlan, "WOE IMEM mismatch offset=%#x want=%#x got=%#x\n",
+-				offset, expected, observed);
+-			return -EIO;
+-		}
+-	}
+-	dev_info(owner->wlan, "WOE IMEM 2268 rows verified\n");
+-	return 0;
+-}
+-
+-static int hsan_woe_setup(struct hsan_woe *owner, u8 *image)
+-{
+-	struct hsan_fermion_prepare_trace prepare;
+-	struct hsan_fermion_symbol_map symbols;
+-	struct hsan_fermion_thread_sample threads;
+-	struct hsan_woe_free_sample cold;
+-	const char *step = "Quark cold init";
+-	unsigned int i;
+-	int ret;
+-
+-	ret = hsan_fermion_prepare(&owner->imem, true, &prepare);
+-	if (ret)
+-		goto fail;
+-	/* The bench polls Quark status and uses no interrupt consumer. */
+-	writel(0, owner->imem.quark_regs + QUARK_IRQ_ENABLE);
+-	writel(0, owner->imem.quark_regs + QUARK_IRQ_ENABLE_LO);
+-	writel(0, owner->imem.quark_regs + QUARK_IRQ_ENABLE_HI);
+-	step = "COP/MQOE reset";
+-	ret = hsan_woe_ring_reset(&owner->rings, &owner->ddr);
+-	if (ret)
+-		goto fail;
+-	step = "XOE pools";
+-	ret = hsan_woe_pool_prepare(&owner->pool, &owner->sram, &owner->ddr,
+-				    hsan_woe_quark_cold, owner, &symbols);
+-	if (ret)
+-		goto fail;
+-	step = "MAC and MQOE ring alignment";
+-	ret = hsan_woe_ring_publish(&owner->rings);
+-	if (ret)
+-		goto fail;
+-	ret = hsan_woe_ring_sample_band1(&owner->rings, &cold);
+-	if (ret)
+-		goto fail;
+-	dev_info(owner->wlan, "WOE Band 1 cold normal=%#x/%#x %08x:%08x small=%#x/%#x %08x:%08x\n",
+-		 cold.producer[0], cold.consumer[0], cold.first_word[0][0], cold.first_word[0][1],
+-		 cold.producer[1], cold.consumer[1], cold.first_word[1][0], cold.first_word[1][1]);
+-	step = "Fermion image";
+-	ret = hsan_woe_load_imem(owner, image, &symbols);
+-	if (ret)
+-		goto fail;
+-	step = "Fermion entry publication";
+-	ret = hsan_fermion_start(&owner->imem, hsan_woe_launch_ready, owner, &threads);
+-	for (i = 0; i < HSAN_FERMION_THREADS; i++)
+-		dev_info(owner->wlan, "WOE entry thread=%u launch=%04x status=%08x npc=%04x\n",
+-			 i, threads.launch_npc[i], threads.status[i], threads.npc[i]);
+-	dev_info(owner->wlan, "WOE published=%#x live=%#x\n", threads.published, threads.live);
+-	if (ret)
+-		goto fail;
+-	return 0;
+-
+-fail:
+-	dev_err(owner->wlan, "WOE %s failed: %d\n", step, ret);
+-	return ret;
+-}
+-
+-int hsan_woe_prepare(struct device *wlan, void __iomem *wlan_regs, u32 *wid800)
+-{
+-	const struct firmware *fw;
+-	void *group;
+-	u8 *image = NULL;
+-	int ret;
+-
+-	mutex_lock(&woe_lock);
+-	if (woe.wlan) {
+-		ret = -EBUSY;
+-		goto out;
+-	}
+-	ret = request_firmware_direct(&fw, HBMB_WOE_FIRMWARE, wlan);
+-	if (ret)
+-		goto out;
+-	if (fw->size == HSAN_FERMION_WOE_IMEM_BYTES) {
+-		image = kvmalloc(fw->size, GFP_KERNEL);
+-		if (image)
+-			memcpy(image, fw->data, fw->size);
+-		ret = image ? hsan_fermion_verify_imem(image, fw->size) : -ENOMEM;
+-	} else {
+-		ret = -EINVAL;
+-	}
+-	release_firmware(fw);
+-	if (ret)
+-		goto out;
+-	group = devres_open_group(wlan, NULL, GFP_KERNEL);
+-	if (!group) {
+-		ret = -ENOMEM;
+-		goto out;
+-	}
+-	woe.wlan = wlan;
+-	ret = hsan_woe_map(&woe, wlan_regs);
+-	if (!ret)
+-		ret = hsan_woe_watchdog_ready(&woe);
+-	if (!ret)
+-		ret = hsan_woe_request_mqoe_irq(&woe);
+-	if (ret) {
+-		devres_release_group(wlan, group);
+-		woe.wlan = NULL;
+-		goto out;
+-	}
+-
+-	/* Published DMA storage and its mappings survive any later error. */
+-	devres_remove_group(wlan, group);
+-	__module_get(THIS_MODULE);
+-	ret = hsan_pie_woe_prepare(hsan_woe_watchdog_ready, &woe);
+-	if (!ret)
+-		ret = hsan_woe_setup(&woe, image);
+-	if (ret) {
+-		woe.quarantined = true;
+-		goto out;
+-	}
+-	woe.running = true;
+-#if IS_BUILTIN(CONFIG_HSAN_TG1_WIFI) && IS_BUILTIN(CONFIG_NF_FLOW_TABLE)
+-	ret = hsan_ft_init(&woe.ft, &hsan_woe_ft_backend, &woe);
+-	if (ret) {
+-		woe.quarantined = true;
+-		goto out;
+-	}
+-	smp_store_release(&woe.ft_initialized, true);
+-#endif
+-	*wid800 = woe.pool.wid800_physical;
+-	dev_info(wlan, "WOE owner DDR=%#x COP=%#x WID800=%#x\n",
+-		 woe.ddr.physical, woe.sram.physical, *wid800);
+-out:
+-	kvfree(image);
+-	mutex_unlock(&woe_lock);
+-	return ret;
+-}
+-
+-int hsan_woe_dump_cpu_queues(struct device *wlan)
+-{
+-	int ret = -ENODEV;
+-
+-	mutex_lock(&woe_lock);
+-	if (woe.wlan == wlan && woe.running)
+-		ret = hsan_pie_woe_dump_cpu_queues(hsan_woe_watchdog_ready, &woe);
+-	mutex_unlock(&woe_lock);
+-	return ret;
+-}
+-
+-int hsan_woe_verify(struct device *wlan)
+-{
+-	struct hsan_fermion_imem_status sample;
+-	struct hsan_woe_free_sample buffers;
+-	unsigned int i;
+-	int ret = -ENODEV;
+-
+-	mutex_lock(&woe_lock);
+-	if (woe.wlan != wlan || !woe.running || woe.quarantined)
+-		goto out;
+-	ret = hsan_woe_ring_verify(&woe.rings);
+-	if (ret)
+-		goto out;
+-	ret = hsan_fermion_imem_snapshot(&woe.imem, &sample);
+-	if (ret)
+-		goto out;
+-	if (!sample.threads_sampled) {
+-		ret = -EIO;
+-		goto out;
+-	}
+-	for (i = 0; i < HSAN_FERMION_THREADS; i++)
+-		dev_info(wlan, "WOE steady thread=%u status=%08x npc=%04x\n",
+-			 i, sample.status[i], sample.pc[i]);
+-	ret = hsan_woe_ring_sample_band1(&woe.rings, &buffers);
+-	if (ret)
+-		goto out;
+-	dev_info(wlan, "WOE Band 1 normal=%#x/%#x %08x:%08x small=%#x/%#x %08x:%08x IRQ=%08x\n",
+-		 buffers.producer[0], buffers.consumer[0], buffers.first_word[0][0], buffers.first_word[0][1],
+-		 buffers.producer[1], buffers.consumer[1], buffers.first_word[1][0], buffers.first_word[1][1],
+-		 readl(woe.imem.quark_regs + QUARK_IRQ_STATUS));
+-	if ((sample.status[2] & QUARK_THREAD_WAIT_MASK) == QUARK_REFILL_WAIT &&
+-	    buffers.producer[0] && buffers.producer[1] &&
+-	    buffers.first_word[0][0] >= 0x90400000 && buffers.first_word[0][0] < 0x92400000 &&
+-	    buffers.first_word[1][0] >= 0x90000000 && buffers.first_word[1][0] < 0x90400000)
+-		woe.host_verified = true;
+-out:
+-	mutex_unlock(&woe_lock);
+-	return ret;
+-}
+-
+-static int hsan_woe_payload(void *context, u16 slot, const u32 words[8])
+-{
+-	struct hsan_woe *owner = context;
+-
+-	return hsan_woe_cop_write_payload(&owner->cop, slot, words);
+-}
+-
+-int hsan_woe_probe_empty(struct device *wlan)
+-{
+-	struct hsan_woe_flush_trace trace[HSAN_WOE_FLUSH_COMMANDS];
+-	const u32 unused_tid[HSAN_WOE_TIDS] = {};
+-	int ret = -ENODEV;
+-
+-	mutex_lock(&woe_lock);
+-	if (woe.wlan != wlan || !woe.host_verified || woe.quarantined)
+-		goto out;
+-	ret = hsan_woe_watchdog_ready(&woe);
+-	if (ret)
+-		goto out;
+-	if (!woe.mailbox.scratch1) {
+-		woe.cop = (struct hsan_woe_cop_mailbox) {
+-			.regs = woe.rings.cop_regs, .pool = &woe.pool,
+-			.request_lock = &woe_cop_lock, .watchdog_context = &woe,
+-			.watchdog_ready = hsan_woe_watchdog_ready,
+-		};
+-		woe.mailbox.scratch1 = woe.imem.quark_regs + QUARK_SCRATCH1;
+-		woe.mailbox.context = &woe;
+-		woe.mailbox.watchdog_ready = hsan_woe_watchdog_ready;
+-		woe.mailbox.write_payload = hsan_woe_payload;
+-		mutex_init(&woe.mailbox.lock);
+-	}
+-	/* The bring-up AP admits no stations, and no TX producer is enabled. */
+-	ret = hsan_woe_flush_user(&woe.mailbox, 0, 0, unused_tid, trace);
+-	dev_info(wlan, "WOE empty 2/5 ret=%d cmd=%08x/%08x final=%08x/%08x consumed_ns=%llu/%llu\n",
+-		 ret, trace[0].notification, trace[1].notification,
+-		 trace[0].final_scratch, trace[1].final_scratch,
+-		 trace[0].consumed_ns, trace[1].consumed_ns);
+-	if (ret)
+-		woe.quarantined = true;
+-	else
+-		woe.mailbox_verified = true;
+-out:
+-	mutex_unlock(&woe_lock);
+-	return ret;
+-}
+-
+-static void hsan_woe_receive(void *context, struct sk_buff *skb,
+-			      const struct hsan_pie_woe_rx *meta)
+-{
+-	struct hsan_woe *owner = context;
+-	struct hsan_woe_station *station = &owner->station;
+-	enum hsan_woe_rx_protection protection = HSAN_WOE_RX_UNVERIFIED;
+-	const struct ethhdr *eth;
+-	const char *decision = "metadata";
+-	u32 ptk_generation = 0;
+-	bool ccmp_verified = false;
+-	bool sample = ++owner->rx_samples <= 8;
+-
+-	if (meta->source_port != HSAN_WOE_BAND1_PORT ||
+-	    !smp_load_acquire(&station->valid) || READ_ONCE(owner->quarantined))
+-		goto drop;
+-	if (!meta->inline_prefix && (meta->woe_user || meta->chip || meta->vport))
+-		goto drop;
+-	decision = "raw format";
+-	if (meta->reason == HSAN_WOE_RX_REASON_RAW &&
+-	    hsan_woe_decode_raw_rx(skb, station->main_peer, &ccmp_verified))
+-		goto drop;
+-	if (unlikely(skb->len < ETH_HLEN))
+-		goto drop;
+-	eth = (const struct ethhdr *)skb->data;
+-	decision = "source or security";
+-	if (!ether_addr_equal(eth->h_source, station->mac))
+-		goto drop;
+-	if (meta->reason == HSAN_WOE_RX_REASON_TCP_CTRL &&
+-	    eth->h_proto != htons(ETH_P_IP) && eth->h_proto != htons(ETH_P_IPV6))
+-		goto drop;
+-	if (ccmp_verified)
+-		protection = HSAN_WOE_RX_RAW_CCMP;
+-	if (eth->h_proto != htons(ETH_P_PAE)) {
+-		if (READ_ONCE(owner->rekey_generation))
+-			goto drop;
+-		if (hsan_woe_ethernet_reason(meta->reason) &&
+-		    ntohs(eth->h_proto) >= ETH_P_802_3_MIN &&
+-		    is_valid_ether_addr(eth->h_dest) &&
+-		    smp_load_acquire(&station->tx_enabled)) {
+-			/*
+-			 * Fermion checks the controlled port and crypto status
+-			 * on the Band 1 path before stripping the WLAN header.
+-			 */
+-			ptk_generation = READ_ONCE(station->ptk_generation);
+-			if (ptk_generation)
+-				protection = HSAN_WOE_RX_FERMION_ETH;
+-		}
+-		if (protection == HSAN_WOE_RX_UNVERIFIED)
+-			goto drop;
+-	}
+-	if (protection == HSAN_WOE_RX_FERMION_ETH && owner->rx_ethernet_samples < 4) {
+-		owner->rx_ethernet_samples++;
+-		sample = true;
+-	}
+-	if (sample)
+-		dev_info(owner->wlan,
+-			 "WOE RX peer=%u EtherType=%#x reason=%u CCMP=%u protection=%u PTK=%u\n",
+-			 station->main_peer, ntohs(eth->h_proto), meta->reason, ccmp_verified,
+-			 protection, ptk_generation);
+-	owner->receive(owner->rx_context, skb, station->main_peer, protection, ptk_generation);
+-	return;
+-
+-drop:
+-	if (sample)
+-		dev_info(owner->wlan, "WOE RX drop %s reason=%u len=%u user=%u chip=%u vport=%u\n",
+-			 decision, meta->reason, skb->len, meta->woe_user, meta->chip, meta->vport);
+-	dev_kfree_skb_any(skb);
+-}
+-
+-static int hsan_woe_pfe_vap_set(struct hsan_woe *owner, bool enabled)
+-{
+-	const u32 control = enabled ? 0x0010bc00 : 0;
+-	void __iomem *vap = owner->pfe_vap;
+-	int ret = hsan_woe_watchdog_ready(owner);
+-
+-	if (ret)
+-		return ret;
+-	/* PFE table 292, VAP 0, in original PUB write_tab128 order. */
+-	writel(0, vap + 12);
+-	writel(0, vap + 8);
+-	writel(control, vap + 4);
+-	writel(0, vap);
+-	if (readl(vap) || readl(vap + 4) != control || readl(vap + 8) || readl(vap + 12))
+-		return -EIO;
+-	dev_info(owner->wlan, "WOE PFE VAP 0 readback %#x\n", control);
+-	return 0;
+-}
+-
+-int hsan_woe_ap_attach(struct device *wlan, struct net_device *netdev, hsan_woe_receive_t receive,
+-		       int (*notify)(void *context, u16 main_peer, u8 tid),
+-		       void (*tx_ba_request)(void *context, u16 main_peer, u32 ptk_generation, u8 tid),
+-		       void __iomem *band1_request, void *context)
+-{
+-	int ret = -ENODEV;
+-
+-	if (!netdev || !receive || !notify || !tx_ba_request || !band1_request)
+-		return -EINVAL;
+-	mutex_lock(&woe_lock);
+-	if (woe.wlan != wlan || !woe.host_verified || !woe.mailbox_verified || woe.quarantined)
+-		goto out;
+-	if (woe.ap_bound) {
+-		ret = -EBUSY;
+-		goto out;
+-	}
+-	ret = hsan_woe_pfe_vap_set(&woe, true);
+-	if (ret)
+-		goto out;
+-	woe.receive = receive;
+-	woe.schedule_notify = notify;
+-	woe.tx_ba_request = tx_ba_request;
+-	woe.schedule_request = band1_request;
+-	woe.rx_context = context;
+-	ret = hsan_pie_woe_bind_rx(hsan_woe_receive, &woe);
+-	if (!ret) {
+-		woe.ap_bound = true;
+-#if IS_BUILTIN(CONFIG_HSAN_TG1_WIFI) && IS_BUILTIN(CONFIG_NF_FLOW_TABLE)
+-		woe.ft_wlan = netdev;
+-#endif
+-	} else if (hsan_woe_pfe_vap_set(&woe, false))
+-		woe.quarantined = true;
+-out:
+-	mutex_unlock(&woe_lock);
+-	return ret;
+-}
+-
+-void hsan_woe_ap_detach(struct device *wlan)
+-{
+-	mutex_lock(&woe_lock);
+-	if (woe.wlan == wlan && woe.ap_bound) {
+-#if IS_BUILTIN(CONFIG_HSAN_TG1_WIFI) && IS_BUILTIN(CONFIG_NF_FLOW_TABLE)
+-		woe.ft_wlan = NULL;
+-		woe.ft_wlan_closed = true;
+-#endif
+-		WRITE_ONCE(woe.station.tx_enabled, false);
+-		hsan_woe_scheduler_stop(&woe);
+-		smp_store_release(&woe.station.valid, false);
+-		hsan_pie_woe_unbind_rx(&woe);
+-		if (hsan_woe_pfe_vap_set(&woe, false))
+-			woe.quarantined = true;
+-		woe.ap_bound = false;
+-		woe.schedule_notify = NULL;
+-		woe.tx_ba_request = NULL;
+-		woe.schedule_request = NULL;
+-		/* Queued work checks scheduler_online under this lock before any I/O. */
+-		cancel_work(&woe.schedule_work);
+-		cancel_work(&woe.feedback_work);
+-	}
+-	mutex_unlock(&woe_lock);
+-}
+-
+-int hsan_woe_sta_prepare(struct device *wlan, const u8 *mac, u16 main_peer, u16 link_peer)
+-{
+-	const u32 clear_pn[HSAN_WOE_TIDS] = {};
+-	int ret = -ENODEV;
+-
+-	if (!is_valid_ether_addr(mac) || main_peer >= 128 || link_peer != main_peer + 160)
+-		return -EINVAL;
+-	mutex_lock(&woe_lock);
+-	if (woe.wlan != wlan || !woe.ap_bound || woe.quarantined)
+-		goto out;
+-	if (woe.station_used) {
+-		ret = -EBUSY;
+-		goto out;
+-	}
+-	ret = hsan_woe_watchdog_ready(&woe);
+-	if (ret)
+-		goto out;
+-	woe.station.main_peer = main_peer;
+-	woe.station.link_peer = link_peer;
+-	woe.station.ptk_generation = 0;
+-	WRITE_ONCE(woe.rekey_generation, 0);
+-	woe.rekey_verified = false;
+-	woe.static_used = false;
+-	ether_addr_copy(woe.station.mac, mac);
+-	woe.station_used = true;
+-	if (woe.reused_station) {
+-		ret = hsan_woe_clear_words(WOE_REUSE_TX_SEQ_TABLE,
+-					   main_peer * HSAN_WOE_TIDS * sizeof(u16), 4);
+-		if (ret)
+-			goto quarantine;
+-	}
+-	ret = hsan_woe_station_publish(&woe.cop, &woe.ddr, &woe.station);
+-	if (ret)
+-		goto quarantine;
+-	if (woe.reused_station) {
+-		ret = hsan_woe_msg_high(&woe, WOE_REUSE_CLEAR_RX_PN, clear_pn);
+-		if (ret)
+-			goto quarantine;
+-		dev_info(wlan, "WOE fresh association peer %u reset TX sequence and RX PN after PTK %u\n",
+-			 main_peer, woe.retired_generation);
+-	}
+-	smp_store_release(&woe.station.valid, true);
+-	dev_info(wlan, "WOE user 0 bound to main peer %u link peer %u\n", main_peer, link_peer);
+-	goto out;
+-
+-quarantine:
+-	woe.quarantined = true;
+-	dev_err(wlan, "WOE user table publication failed: %d\n", ret);
+-out:
+-	mutex_unlock(&woe_lock);
+-	return ret;
+-}
+-
+-int hsan_woe_sta_enable(struct device *wlan, u16 main_peer, u32 ptk_generation)
+-{
+-	int ret = -ENODEV;
+-
+-	mutex_lock(&woe_lock);
+-	if (woe.wlan == wlan && woe.station.valid && !woe.quarantined &&
+-	    woe.station.main_peer == main_peer && woe.reconnect.cookie &&
+-	    ptk_generation == woe.reconnect.generation) {
+-		ret = -EINPROGRESS;
+-		goto unlock;
+-	}
+-	if (woe.wlan == wlan && woe.station.valid && !woe.quarantined &&
+-	    woe.station.main_peer == main_peer && ptk_generation &&
+-	    ptk_generation != woe.retired_generation && !woe.reconnect.cookie &&
+-	    ptk_generation != woe.rekey_generation &&
+-	    (!woe.station.ptk_generation || woe.station.ptk_generation == ptk_generation)) {
+-		ret = hsan_woe_station_authorize(&woe.cop, main_peer, true);
+-		if (!ret) {
+-			woe.station.ptk_generation = ptk_generation;
+-			WRITE_ONCE(woe.rekey_generation, 0);
+-			woe.rekey_verified = false;
+-			smp_store_release(&woe.station.tx_enabled, true);
+-			if (!woe.scheduler_online) {
+-				smp_store_release(&woe.scheduler_online, true);
+-				enable_irq(woe.mqoe_irq);
+-				schedule_work(&woe.feedback_work);
+-				schedule_work(&woe.schedule_work);
+-			}
+-			dev_info(wlan, "WOE admitted main peer %u PTK generation %u\n", main_peer, ptk_generation);
+-		}
+-	}
+-unlock:
+-	mutex_unlock(&woe_lock);
+-	return ret;
+-}
+-
+-static int hsan_woe_msg_high(struct hsan_woe *owner, u32 command,
+-			     const u32 payload[HSAN_WOE_TIDS])
+-{
+-	void __iomem *scratch = owner->imem.quark_regs + QUARK_SCRATCH0;
+-	u32 value;
+-	int ret;
+-
+-	ret = hsan_woe_watchdog_ready(owner);
+-	if (ret)
+-		return ret;
+-	ret = readl_poll_timeout(scratch, value, !value, 100, 100000);
+-	if (ret) {
+-		dev_err(owner->wlan, "WOE high command %#x pre-idle scratch=%#x err=%d\n",
+-			command, value, ret);
+-		return ret;
+-	}
+-	ret = hsan_woe_cop_write_table(&owner->cop, 1536, 0, payload, HSAN_WOE_TIDS);
+-	if (ret) {
+-		dev_err(owner->wlan, "WOE high command %#x COP write scratch=%#x err=%d\n",
+-			command, readl(scratch), ret);
+-		return ret;
+-	}
+-	writel(BIT(31) | command << 8, scratch);
+-	ret = readl_poll_timeout(scratch, value, !value, 100, 100000);
+-	if (ret)
+-		dev_err(owner->wlan, "WOE high command %#x post-submit scratch=%#x err=%d\n",
+-			command, value, ret);
+-	return ret;
+-}
+-
+-static void hsan_woe_scheduler_stop(struct hsan_woe *owner)
+-{
+-	lockdep_assert_held(&woe_lock);
+-	if (!owner->scheduler_online)
+-		return;
+-	smp_store_release(&owner->scheduler_online, false);
+-	disable_irq_nosync(owner->mqoe_irq);
+-	owner->schedule_batches = 0;
+-	owner->schedule_rearm_pending = false;
+-	if (!hsan_woe_watchdog_ready(owner))
+-		writel(WOE_MQOE_TIMEOUT_BIT, owner->rings.mqoe_regs + WOE_MQOE_TIMEOUT_MASK);
+-	dev_info(owner->wlan, "WOE scheduler stopped irq=%u n2h=%u tx_ba=%u wakes=%u rearms=%u idle_acks=%u ignored=%u\n",
+-		 owner->schedule_irqs, owner->schedule_messages, owner->schedule_tx_ba,
+-		 owner->schedule_wakes, owner->schedule_rearms, owner->schedule_idle_acks,
+-		 owner->schedule_ignored);
+-}
+-
+-static void hsan_woe_scheduler_fault(struct hsan_woe *owner, const char *step, int error)
+-{
+-	int ret;
+-
+-	lockdep_assert_held(&woe_lock);
+-	WRITE_ONCE(owner->station.tx_enabled, false);
+-	owner->quarantined = true;
+-	hsan_woe_scheduler_stop(owner);
+-	dev_err(owner->wlan, "WOE scheduler %s err=%d, admission blocked\n", step, error);
+-	if (owner->static_cookie && !hsan_woe_watchdog_ready(owner)) {
+-		ret = hsan_pie_woe_static_tcp_remove(owner->static_cookie,
+-						     hsan_woe_watchdog_ready, owner);
+-		if (ret)
+-			dev_err(owner->wlan, "WOE scheduler static cookie=%llu removal err=%d\n",
+-				owner->static_cookie, ret);
+-	}
+-#if IS_BUILTIN(CONFIG_HSAN_TG1_WIFI) && IS_BUILTIN(CONFIG_NF_FLOW_TABLE)
+-	if (owner->ft_hw.cookie && !hsan_woe_watchdog_ready(owner)) {
+-		ret = hsan_pie_woe_static_tcp_remove(owner->ft_hw.cookie,
+-						     hsan_woe_watchdog_ready, owner);
+-		if (ret)
+-			dev_err(owner->wlan, "WOE scheduler flowtable cookie=%llu removal err=%d\n",
+-				owner->ft_hw.cookie, ret);
+-	}
+-#endif
+-}
+-
+-static int hsan_woe_scheduler_rearm(struct hsan_woe *owner, const char *source)
+-{
+-	const u32 payload[HSAN_WOE_TIDS] = {};
+-	int ret;
+-
+-	owner->schedule_rearm_pending = false;
+-	ret = hsan_woe_msg_high(owner, WOE_SCHED_REARM_BAND1, payload);
+-	if (!ret) {
+-		owner->schedule_rearms++;
+-		if (owner->schedule_rearms <= 4)
+-			dev_info(owner->wlan, "WOE scheduler rearmed Band 1 after %s\n", source);
+-	}
+-	return ret;
+-}
+-
+-static int hsan_woe_schedule_message(struct hsan_woe *owner, const u8 *message)
+-{
+-	const struct hsan_woe_table *txq = hsan_woe_pool_table(&owner->pool, WOE_SCHED_TXQ_TABLE);
+-	u16 peer = owner->station.main_peer;
+-	u16 tag = get_unaligned_le16(message + 10);
+-	u16 hint = FIELD_GET(GENMASK(11, 3), tag);
+-	u8 selector = message[11] >> 4;
+-	u8 type = message[8], active, tid = tag & 7;
+-	int ret;
+-
+-	owner->schedule_messages++;
+-	if (owner->schedule_messages <= 8)
+-		dev_info(owner->wlan, "WOE N2H channel=%u type=%#x selector=%u peer=%u tid=%u\n",
+-			 message[15] & 7, type, selector, hint, tid);
+-	if (message[15] & 7) {
+-		owner->schedule_ignored++;
+-		return 0;
+-	}
+-	if (type == WOE_SCHED_N2H_TX_BA) {
+-		/* TX BA carries a chip and WLAN peer; have-data carries a band. */
+-		if (selector || tid || (hint != peer && hint != owner->station.link_peer)) {
+-			owner->schedule_ignored++;
+-			return 0;
+-		}
+-		owner->schedule_tx_ba++;
+-		owner->tx_ba_request(owner->rx_context, peer, owner->station.ptk_generation, tid);
+-		return 0;
+-	}
+-	if (type != WOE_SCHED_N2H_HAVE_DATA || selector != WOE_SCHED_BAND1) {
+-		owner->schedule_ignored++;
+-		return 0;
+-	}
+-	if (!txq || txq->physical + WOE_SCHED_TXQ_ACTIVE != owner->pool.wid800_physical ||
+-	    2 * WOE_SCHED_TXQ_ACTIVE + peer >= txq->depth * txq->stride)
+-		return -EIO;
+-	active = readb(txq->base + 2 * WOE_SCHED_TXQ_ACTIVE + peer);
+-	if (!active)
+-		return hsan_woe_scheduler_rearm(owner, "have-data without an active peer");
+-	tid = fls(active) - 1;
+-	ret = owner->schedule_notify(owner->rx_context, peer, tid);
+-	if (ret == -ENETDOWN || ret == -ENODEV) {
+-		owner->schedule_ignored++;
+-		return 0;
+-	}
+-	if (!ret) {
+-		owner->schedule_rearm_pending = true;
+-		owner->schedule_wakes++;
+-		if (owner->schedule_wakes <= 4)
+-			dev_info(owner->wlan, "WOE N2H schedule peer=%u TID=%u active=%#x PTK=%u\n",
+-				 peer, tid, active, owner->station.ptk_generation);
+-	}
+-	return ret;
+-}
+-
+-static irqreturn_t hsan_woe_schedule_irq(int irq, void *context)
+-{
+-	struct hsan_woe *owner = context;
+-	void __iomem *mqoe = owner->rings.mqoe_regs;
+-	int ret;
+-
+-	mutex_lock(&woe_lock);
+-	if (!owner->scheduler_online)
+-		goto unlock;
+-	if (owner->quarantined) {
+-		hsan_woe_scheduler_stop(owner);
+-		goto unlock;
+-	}
+-	ret = hsan_woe_watchdog_ready(owner);
+-	if (ret) {
+-		hsan_woe_scheduler_fault(owner, "IRQ watchdog gate", ret);
+-		goto unlock;
+-	}
+-	writel(WOE_MQOE_TIMEOUT_BIT, mqoe + WOE_MQOE_TIMEOUT_MASK);
+-	writel(WOE_MQOE_TIMEOUT_BIT, mqoe + WOE_MQOE_TIMEOUT_STATUS);
+-	owner->schedule_irqs++;
+-	owner->schedule_batches = 0;
+-	schedule_work(&owner->schedule_work);
+-unlock:
+-	mutex_unlock(&woe_lock);
+-	return IRQ_HANDLED;
+-}
+-
+-static int hsan_woe_service_n2h(struct hsan_woe *owner)
+-{
+-	u8 message[HSAN_WOE_N2H_BYTES];
+-	unsigned int i;
+-	int ret;
+-
+-	lockdep_assert_held(&woe_lock);
+-	for (i = 0; i < WOE_SCHED_BATCH; i++) {
+-		ret = hsan_woe_cop_pop_n2h(&owner->cop, message);
+-		if (ret == -ENODATA)
+-			return 0;
+-		if (ret)
+-			return ret;
+-		ret = hsan_woe_schedule_message(owner, message);
+-		if (ret)
+-			return ret;
+-	}
+-	return 1;
+-}
+-
+-static void hsan_woe_schedule_work(struct work_struct *work)
+-{
+-	struct hsan_woe *owner = container_of(work, struct hsan_woe, schedule_work);
+-	int ret;
+-
+-	mutex_lock(&woe_lock);
+-	if (!owner->scheduler_online)
+-		goto unlock;
+-	if (owner->quarantined) {
+-		hsan_woe_scheduler_stop(owner);
+-		goto unlock;
+-	}
+-	ret = hsan_woe_service_n2h(owner);
+-	if (ret < 0) {
+-		hsan_woe_scheduler_fault(owner, "N2H service", ret);
+-		goto unlock;
+-	}
+-	if (!ret) {
+-		ret = hsan_woe_watchdog_ready(owner);
+-		if (ret)
+-			hsan_woe_scheduler_fault(owner, "IRQ unmask watchdog gate", ret);
+-		else
+-			writel(0, owner->rings.mqoe_regs + WOE_MQOE_TIMEOUT_MASK);
+-		owner->schedule_batches = 0;
+-		goto unlock;
+-	}
+-	if (++owner->schedule_batches < WOE_SCHED_MAX_BATCHES)
+-		schedule_work(&owner->schedule_work);
+-	else
+-		hsan_woe_scheduler_fault(owner, "N2H batch limit", -EOVERFLOW);
+-unlock:
+-	mutex_unlock(&woe_lock);
+-}
+-
+-static int hsan_woe_service_feedback(struct hsan_woe *owner)
+-{
+-	const u32 allowed = WOE_SCHED_FEEDBACK_VALID | WOE_SCHED_FEEDBACK_STATE |
+-			    WOE_SCHED_FEEDBACK_BAND | WOE_SCHED_FEEDBACK_VAP;
+-	u32 request, vap;
+-	int ret;
+-
+-	lockdep_assert_held(&woe_lock);
+-	ret = hsan_woe_watchdog_ready(owner);
+-	if (ret)
+-		return ret;
+-	request = readl(owner->schedule_request);
+-	if (!request)
+-		return 0;
+-	vap = FIELD_GET(WOE_SCHED_FEEDBACK_VAP, request);
+-	if ((request & ~allowed) || !(request & WOE_SCHED_FEEDBACK_VALID) ||
+-	    FIELD_GET(WOE_SCHED_FEEDBACK_BAND, request) != WOE_SCHED_BAND1 ||
+-	    FIELD_GET(WOE_SCHED_FEEDBACK_STATE, request) > 2 ||
+-	    (vap && vap != WOE_SCHED_AP_VAP)) {
+-		owner->schedule_ignored++;
+-		dev_warn_ratelimited(owner->wlan, "WOE ignored scheduler feedback %#x\n", request);
+-		return 0;
+-	}
+-	/* Firmware also reports VAP 0 for an idle Band 1 scheduler. */
+-	writel(0, owner->schedule_request);
+-	if (!owner->schedule_rearm_pending) {
+-		owner->schedule_idle_acks++;
+-		if (owner->schedule_idle_acks <= 4)
+-			dev_info(owner->wlan, "WOE WCPU feedback %#x acknowledged without pending have-data\n",
+-				 request);
+-		return 0;
+-	}
+-	ret = hsan_woe_scheduler_rearm(owner, "WCPU feedback");
+-	if (!ret && owner->schedule_rearms <= 4)
+-		dev_info(owner->wlan, "WOE WCPU feedback %#x rearmed Band 1\n", request);
+-	return ret;
+-}
+-
+-static void hsan_woe_feedback_work(struct work_struct *work)
+-{
+-	struct hsan_woe *owner = container_of(work, struct hsan_woe, feedback_work);
+-	int ret;
+-
+-	mutex_lock(&woe_lock);
+-	if (owner->scheduler_online && !owner->quarantined) {
+-		ret = hsan_woe_service_feedback(owner);
+-		if (ret)
+-			hsan_woe_scheduler_fault(owner, "feedback service", ret);
+-	}
+-	mutex_unlock(&woe_lock);
+-}
+-
+-void hsan_woe_sched_feedback_irq(struct device *wlan)
+-{
+-	/* The mailbox RX thread must remain available for WCPU completion replies. */
+-	if (smp_load_acquire(&woe.scheduler_online) && READ_ONCE(woe.wlan) == wlan)
+-		schedule_work(&woe.feedback_work);
+-}
+-
+-int hsan_woe_rx_ba(struct device *wlan, u16 main_peer, u8 tid, u16 ssn, u16 window)
+-{
+-	u32 payload[HSAN_WOE_TIDS] = {};
+-	u32 command;
+-	int ret = -ENODEV;
+-
+-	if (tid >= HSAN_WOE_TIDS || window > 256 || ssn >= 4096)
+-		return -EINVAL;
+-	mutex_lock(&woe_lock);
+-	if (woe.wlan != wlan || !woe.station.valid || woe.quarantined ||
+-	    woe.station.main_peer != main_peer)
+-		goto out;
+-	if (window) {
+-		command = 0x10000;
+-		/* The stock XOE transport reverses the host mailbox words. */
+-		payload[0] = ssn;
+-		payload[1] = (u32)window << 16 | (u32)tid << 4;
+-	} else {
+-		command = 0x11000 | (u32)tid << 9;
+-	}
+-	ret = hsan_woe_msg_high(&woe, command, payload);
+-	if (ret)
+-		woe.quarantined = true;
+-out:
+-	mutex_unlock(&woe_lock);
+-	return ret;
+-}
+-
+-static void hsan_woe_log_queues(struct hsan_woe *owner, const char *phase,
+-				const struct hsan_woe_retire_sample *sample)
+-{
+-	struct device *wlan = owner->wlan;
+-	unsigned int tid;
+-
+-	dev_info(wlan,
+-		 "WOE retirement %s time=%llu STA=%pM peer=%u link=%u PTK=%u MAC BA=%#llx MQOE BA=%#llx depth=%u prod=%#x cons=%#x slot=%u %16phN\n",
+-		 phase, sample->sampled_ns, owner->station.mac, owner->station.main_peer,
+-		 owner->station.link_peer, owner->station.ptk_generation, sample->ba_mac,
+-		 sample->ba_mqoe, sample->ba_depth, sample->ba_producer, sample->ba_consumer,
+-		 sample->ba_slot, sample->ba_row);
+-	dev_info(wlan,
+-		 "WOE retirement %s MQOE BA=%08x/%08x/%08x/%08x RX=%08x/%08x/%08x MAC RX=%08x/%08x PPDU=%08x/%08x MSDU=%#x\n",
+-		 phase, sample->mqoe_ba[0], sample->mqoe_ba[1], sample->mqoe_ba[2],
+-		 sample->mqoe_ba[3], sample->mqoe_rx[0], sample->mqoe_rx[1], sample->mqoe_rx[2],
+-		 sample->rpu_rx[0], sample->rpu_rx[1], sample->ppdu[0], sample->ppdu[1], sample->msdu_mac);
+-	for (tid = 0; tid < ARRAY_SIZE(sample->tid); tid++)
+-		dev_info(wlan,
+-			 "WOE retirement %s TID %u release=%08x/%08x/%08x/%08x MSDU=%08x/%08x\n",
+-			 phase, tid, sample->tid[tid].release[0], sample->tid[tid].release[1],
+-			 sample->tid[tid].release[2], sample->tid[tid].release[3],
+-			 sample->tid[tid].msdu_tx, sample->tid[tid].msdu_link1);
+-}
+-
+-static int hsan_woe_observe_queues(struct hsan_woe *owner, const char *phase, u16 slot,
+-				   struct hsan_woe_retire_sample *sample)
+-{
+-	int ret;
+-
+-	ret = hsan_woe_ring_sample_retirement(&owner->rings, owner->station.main_peer, 0,
+-					     slot, sample);
+-	if (ret)
+-		dev_info(owner->wlan, "WOE retirement %s queue sampling returned %d\n", phase, ret);
+-	else
+-		hsan_woe_log_queues(owner, phase, sample);
+-	return ret;
+-}
+-
+-int hsan_woe_pending_band1_tx(struct device *wlan, u16 *peer, u8 *tid)
+-{
+-	struct hsan_woe_retire_sample sample;
+-	int index, ret = -ENODEV;
+-
+-	mutex_lock(&woe_lock);
+-	if (woe.wlan != wlan || !woe.station.valid || !woe.station.tx_enabled ||
+-	    woe.quarantined)
+-		goto out;
+-	ret = hsan_woe_ring_sample_retirement(&woe.rings, woe.station.main_peer, 0,
+-					     HSAN_WOE_BA_NEXT_SLOT, &sample);
+-	if (ret)
+-		goto out;
+-	ret = -ENODATA;
+-	for (index = ARRAY_SIZE(sample.tid) - 1; index >= 0; index--) {
+-		if ((u16)sample.tid[index].msdu_tx == (u16)sample.tid[index].msdu_link1)
+-			continue;
+-		*peer = woe.station.main_peer;
+-		*tid = index;
+-		ret = 0;
+-		break;
+-	}
+-out:
+-	mutex_unlock(&woe_lock);
+-	return ret;
+-}
+-
+-int hsan_woe_observe_retirement(struct device *wlan)
+-{
+-	struct hsan_woe_retire_sample before, after;
+-	u8 cookie;
+-	int ret = -ENODEV;
+-
+-	mutex_lock(&woe_lock);
+-	if (woe.wlan != wlan || !woe.station.valid || woe.quarantined)
+-		goto unlock;
+-	ret = hsan_woe_observe_queues(&woe, "before-0x13de", HSAN_WOE_BA_NEXT_SLOT, &before);
+-	if (ret)
+-		goto unlock;
+-	ret = hsan_woe_wcpu_query_empty(wlan, woe.station.mac, &cookie);
+-	if (ret && ret != -EAGAIN)
+-		goto unlock;
+-	dev_info(wlan, "WOE retirement WCPU 0x13de cookie=%u result=%d observation follows\n",
+-		 cookie, ret);
+-	if (hsan_woe_observe_queues(&woe, "after-0x13de", before.ba_slot, &after) && !ret)
+-		ret = -EAGAIN;
+-unlock:
+-	mutex_unlock(&woe_lock);
+-	return ret;
+-}
+-
+-static int hsan_woe_sta_block_locked(struct device *wlan, u16 main_peer,
+-				    u8 *retired_cookie)
+-{
+-	struct hsan_woe_flush_trace trace[HSAN_WOE_FLUSH_COMMANDS];
+-	struct hsan_woe_retire_sample before, after;
+-	u64 static_cookie = woe.static_cookie;
+-	unsigned int attempt;
+-	u32 producer;
+-	u16 slot = HSAN_WOE_BA_NEXT_SLOT;
+-	u8 cookie;
+-	int ret = 0;
+-
+-	lockdep_assert_held(&woe_lock);
+-	if (woe.wlan != wlan || !woe.station.valid || woe.station.main_peer != main_peer)
+-		return 0;
+-#if IS_BUILTIN(CONFIG_HSAN_TG1_WIFI) && IS_BUILTIN(CONFIG_NF_FLOW_TABLE)
+-	if (woe.ft_hw.cookie)
+-		return -EBUSY;
+-#endif
+-	woe.canary.cookie = 0;
+-	WRITE_ONCE(woe.station.tx_enabled, false);
+-	hsan_woe_scheduler_stop(&woe);
+-	if (!hsan_woe_observe_queues(&woe, "pre-flush", slot, &before))
+-		slot = before.ba_slot;
+-	if (static_cookie) {
+-		ret = hsan_pie_woe_static_tcp_remove(static_cookie, hsan_woe_watchdog_ready, &woe);
+-		if (ret)
+-			goto quarantine;
+-	}
+-	ret = hsan_woe_station_authorize(&woe.cop, main_peer, false);
+-	if (ret)
+-		goto quarantine;
+-	ret = hsan_woe_flush_user(&woe.mailbox, 0, 0, woe.station.msdu_addr, trace);
+-	if (ret)
+-		goto quarantine;
+-	for (attempt = 0; attempt < 5; attempt++) {
+-		ret = hsan_woe_wcpu_query_empty(wlan, woe.station.mac, &cookie);
+-		if (ret != -EAGAIN)
+-			break;
+-		usleep_range(10000, 20000);
+-	}
+-	if (ret)
+-		goto quarantine;
+-	ret = hsan_woe_watchdog_ready(&woe);
+-	if (ret)
+-		goto quarantine;
+-	ret = readl_poll_timeout(woe.rings.wlan_regs + WOE_MAC_BA_PRODUCER, producer,
+-		producer == readl(woe.rings.wlan_regs + WOE_MAC_BA_CONSUMER), 100, 100000);
+-	if (!ret) {
+-		dev_info(wlan,
+-			 "WOE retirement peer %u Quark 2 cmd=%08x final=%08x consumed=%llu Quark 5 cmd=%08x final=%08x consumed=%llu WCPU 0x13de cookie=%u\n",
+-			 main_peer, trace[0].notification, trace[0].final_scratch, trace[0].consumed_ns,
+-			 trace[1].notification, trace[1].final_scratch, trace[1].consumed_ns, cookie);
+-		hsan_woe_observe_queues(&woe, "post-flush", slot, &after);
+-		if (static_cookie) {
+-			dev_info(wlan,
+-				 "WOE static cookie=%llu peer=%u PTK=%u retired with WCPU cookie=%u\n",
+-				 static_cookie, main_peer, woe.static_ptk_generation, cookie);
+-			woe.static_cookie = 0;
+-			woe.static_ptk_generation = 0;
+-			if (retired_cookie)
+-				*retired_cookie = cookie;
+-		}
+-	}
+-quarantine:
+-	if (ret)
+-		woe.quarantined = true;
+-	return ret;
+-}
+-
+-int hsan_woe_sta_block(struct device *wlan, u16 main_peer)
+-{
+-	int ret;
+-
+-	mutex_lock(&woe_lock);
+-	ret = hsan_woe_sta_block_locked(wlan, main_peer, NULL);
+-	mutex_unlock(&woe_lock);
+-	return ret;
+-}
+-
+-int hsan_woe_static_add(struct device *wlan, u64 cookie, u16 sta_port,
+-			const u8 *ap, const u8 *lan_host, const u8 *lan_router)
+-{
+-	struct hsan_woe_static_tcp flow = { .cookie = cookie, .sta_port = sta_port };
+-	int cleanup, ret = -ENODEV;
+-
+-	if (!cookie || !ap || !lan_host || !lan_router || !is_valid_ether_addr(ap) ||
+-	    !is_valid_ether_addr(lan_host) || !is_valid_ether_addr(lan_router))
+-		return -EINVAL;
+-	mutex_lock(&woe_lock);
+-	if (woe.wlan != wlan || !woe.running || !woe.host_verified || !woe.mailbox_verified ||
+-	    !woe.ap_bound || !woe.station.valid || !woe.station.tx_enabled ||
+-	    !woe.station.ptk_generation || woe.quarantined)
+-		goto unlock;
+-	if (woe.static_cookie) {
+-		ret = -EBUSY;
+-		goto unlock;
+-	}
+-#if IS_BUILTIN(CONFIG_HSAN_TG1_WIFI) && IS_BUILTIN(CONFIG_NF_FLOW_TABLE)
+-	if (woe.ft_hw.cookie) {
+-		ret = -EBUSY;
+-		goto unlock;
+-	}
+-#endif
+-	ret = hsan_woe_watchdog_ready(&woe);
+-	if (ret)
+-		goto unlock;
+-	ether_addr_copy(flow.sta, woe.station.mac);
+-	ether_addr_copy(flow.ap, ap);
+-	ether_addr_copy(flow.lan_host, lan_host);
+-	ether_addr_copy(flow.lan_router, lan_router);
+-	woe.static_cookie = cookie;
+-	woe.static_ptk_generation = woe.station.ptk_generation;
+-	ret = hsan_pie_woe_static_tcp_add(&flow, hsan_woe_watchdog_ready, &woe);
+-	if (ret) {
+-		cleanup = hsan_pie_woe_static_tcp_remove(cookie, hsan_woe_watchdog_ready, &woe);
+-		if (cleanup && cleanup != -ENOENT && cleanup != -ENODEV) {
+-			WRITE_ONCE(woe.station.tx_enabled, false);
+-			woe.quarantined = true;
+-			hsan_woe_scheduler_stop(&woe);
+-			dev_err(wlan, "WOE static cookie=%llu add err=%d cleanup err=%d\n",
+-				cookie, ret, cleanup);
+-			goto unlock;
+-		}
+-		woe.static_cookie = 0;
+-		woe.static_ptk_generation = 0;
+-		goto unlock;
+-	}
+-	dev_info(wlan, "WOE static cookie=%llu STA=%pM peer=%u link=%u PTK=%u port=%u\n",
+-		 cookie, flow.sta, woe.station.main_peer, woe.station.link_peer,
+-		 woe.static_ptk_generation, sta_port);
+-	woe.static_used = true;
+-unlock:
+-	mutex_unlock(&woe_lock);
+-	return ret;
+-}
+-
+-int hsan_woe_static_remove(struct device *wlan, u64 cookie)
+-{
+-	int ret = -ENOENT;
+-
+-	if (!cookie)
+-		return -EINVAL;
+-	mutex_lock(&woe_lock);
+-	if (woe.wlan == wlan && woe.station.valid && woe.static_cookie == cookie &&
+-	    woe.static_ptk_generation == woe.station.ptk_generation)
+-		ret = hsan_woe_sta_block_locked(wlan, woe.station.main_peer, NULL);
+-	mutex_unlock(&woe_lock);
+-	return ret;
+-}
+-
+-static u16 hsan_woe_canary_next(u16 cursor, u16 depth)
+-{
+-	if ((cursor & (depth - 1)) == depth - 1)
+-		return (cursor ^ WOE_CANARY_PHASE) & WOE_CANARY_PHASE;
+-	return cursor + 1;
+-}
+-
+-static bool hsan_woe_canary_queues_empty(const struct hsan_woe_retire_sample *sample)
+-{
+-	u32 ba = sample->ba_producer, rx = sample->rpu_rx[0];
+-	unsigned int tid;
+-
+-	/* MQOE read indices omit the phase. Its query writer and MAC include it. */
+-	if (sample->ba_consumer != ba || sample->mqoe_ba[3] >> 16 != ba ||
+-	    (u16)sample->mqoe_ba[1] != (ba & ~WOE_CANARY_PHASE) ||
+-	    (u16)sample->mqoe_ba[2] != (ba & ~WOE_CANARY_PHASE) ||
+-	    sample->rpu_rx[1] != rx || sample->mqoe_rx[0] >> 16 != rx ||
+-	    (u16)sample->mqoe_rx[1] != (rx & ~WOE_CANARY_PHASE) ||
+-	    (u16)sample->mqoe_rx[2] != (rx & ~WOE_CANARY_PHASE) ||
+-	    sample->ppdu[0] || sample->ppdu[1])
+-		return false;
+-	for (tid = 0; tid < ARRAY_SIZE(sample->tid); tid++) {
+-		const struct hsan_woe_retire_tid *row = &sample->tid[tid];
+-		u16 producer = row->msdu_tx;
+-
+-		/* XOE 776 stores the COP release word first in the SRAM alias. */
+-		if ((u16)row->msdu_link1 != producer ||
+-		    (u16)swab32(row->release[0]) != producer ||
+-		    (u16)swab32(row->release[1]) != producer)
+-			return false;
+-	}
+-	return true;
+-}
+-
+-static bool hsan_woe_canary_same_tx(const struct hsan_woe_retire_sample *a,
+-				   const struct hsan_woe_retire_sample *b)
+-{
+-	return a->ba_mac == b->ba_mac && a->ba_mqoe == b->ba_mqoe &&
+-	       a->msdu_mac == b->msdu_mac && a->ba_depth == b->ba_depth &&
+-	       a->ba_producer == b->ba_producer && a->ba_consumer == b->ba_consumer &&
+-	       !memcmp(a->mqoe_ba, b->mqoe_ba, sizeof(a->mqoe_ba)) &&
+-	       !memcmp(a->ppdu, b->ppdu, sizeof(a->ppdu)) &&
+-	       !memcmp(a->tid, b->tid, sizeof(a->tid));
+-}
+-
+-static bool hsan_woe_canary_same_queues(const struct hsan_woe_retire_sample *a,
+-				       const struct hsan_woe_retire_sample *b)
+-{
+-	return hsan_woe_canary_same_tx(a, b) &&
+-	       !memcmp(a->mqoe_rx, b->mqoe_rx, sizeof(a->mqoe_rx)) &&
+-	       !memcmp(a->rpu_rx, b->rpu_rx, sizeof(a->rpu_rx));
+-}
+-
+-int hsan_woe_sta_rekey_ready(struct device *wlan, u16 main_peer)
+-{
+-	struct hsan_woe_retire_sample before, after;
+-	int ret = -ENODEV;
+-
+-	mutex_lock(&woe_lock);
+-	if (woe.wlan != wlan || !woe.station.valid || !woe.station.ptk_generation ||
+-	    woe.station.main_peer != main_peer || woe.quarantined)
+-		goto unlock;
+-	ret = -EBUSY;
+-	if (woe.station.tx_enabled || woe.scheduler_online || woe.static_cookie ||
+-	    woe.reconnect.cookie)
+-		goto unlock;
+-#if IS_BUILTIN(CONFIG_HSAN_TG1_WIFI) && IS_BUILTIN(CONFIG_NF_FLOW_TABLE)
+-	if (!woe.ft_wlan_closed || woe.ft_hw.cookie)
+-		goto unlock;
+-#endif
+-	WRITE_ONCE(woe.rekey_generation, woe.station.ptk_generation);
+-	woe.rekey_verified = false;
+-	synchronize_rcu();
+-	ret = hsan_woe_ring_sample_retirement(&woe.rings, main_peer, 0,
+-					     HSAN_WOE_BA_NEXT_SLOT, &before);
+-	if (ret)
+-		goto unlock;
+-	ret = hsan_pie_woe_rx_drained(hsan_woe_watchdog_ready, &woe);
+-	if (ret)
+-		goto unlock;
+-	ret = hsan_woe_ring_sample_retirement(&woe.rings, main_peer, 0, before.ba_slot, &after);
+-	if (!ret && (!hsan_woe_canary_queues_empty(&after) ||
+-		     !hsan_woe_canary_same_queues(&before, &after)))
+-		ret = -EBUSY;
+-	if (!ret)
+-		woe.rekey_verified = true;
+-unlock:
+-	mutex_unlock(&woe_lock);
+-	return ret;
+-}
+-
+-/* The caller has installed a distinct pairwise key on the closed station. */
+-int hsan_woe_sta_rekey(struct device *wlan, u16 main_peer, u32 generation)
+-{
+-	const u32 clear_rx[HSAN_WOE_TIDS] = {};
+-	const u32 start_tx[] = { 0, 1 };
+-	const struct hsan_woe_table *table;
+-	unsigned int offset = main_peer * sizeof(start_tx);
+-	int ret = -ESTALE;
+-
+-	mutex_lock(&woe_lock);
+-	if (woe.wlan != wlan || !woe.station.valid || woe.station.main_peer != main_peer ||
+-	    woe.quarantined || woe.station.tx_enabled || !woe.rekey_generation ||
+-	    !woe.rekey_verified ||
+-	    woe.rekey_generation != woe.station.ptk_generation || !generation ||
+-	    generation == woe.rekey_generation || generation == woe.retired_generation)
+-		goto unlock;
+-	table = hsan_woe_pool_table(&woe.pool, WOE_REUSE_TX_PN_TABLE);
+-	if (!table || table->stride != sizeof(start_tx) || main_peer >= table->depth)
+-		goto quarantine;
+-	ret = hsan_woe_cop_write_table(&woe.cop, WOE_REUSE_TX_PN_TABLE, offset, start_tx,
+-				       ARRAY_SIZE(start_tx));
+-	if (ret)
+-		goto quarantine;
+-	if (ioread32be(table->base + offset) || ioread32be(table->base + offset + 4) != 1) {
+-		ret = -EIO;
+-		goto quarantine;
+-	}
+-	ret = hsan_woe_msg_high(&woe, WOE_REUSE_CLEAR_RX_PN, clear_rx);
+-	if (ret)
+-		goto quarantine;
+-	woe.station.ptk_generation = generation;
+-	woe.rekey_verified = false;
+-	dev_info(wlan, "WOE peer %u PTK %u to %u TX/RX PN reset\n",
+-		 main_peer, woe.rekey_generation, generation);
+-	goto unlock;
+-
+-quarantine:
+-	woe.quarantined = true;
+-unlock:
+-	mutex_unlock(&woe_lock);
+-	return ret;
+-}
+-
+-#if IS_BUILTIN(CONFIG_HSAN_TG1_WIFI) && IS_BUILTIN(CONFIG_NF_FLOW_TABLE)
+-static bool hsan_woe_ft_ready(void *context)
+-{
+-	struct hsan_woe *owner = context;
+-	bool ready;
+-
+-	mutex_lock(&woe_lock);
+-	ready = owner->running && owner->host_verified && owner->mailbox_verified &&
+-		owner->ap_bound && !owner->quarantined && !owner->static_cookie &&
+-		(owner->ft_hw.cookie || !hsan_pie_woe_tcp_ready());
+-	mutex_unlock(&woe_lock);
+-	return ready;
+-}
+-
+-static bool hsan_woe_ft_supports(void *context, const struct net_device *dev)
+-{
+-	struct hsan_woe *owner = context;
+-	bool supported;
+-
+-	mutex_lock(&woe_lock);
+-	supported = dev && (dev == owner->ft_wlan || hsan_pie_woe_endpoint(dev));
+-	mutex_unlock(&woe_lock);
+-	return supported;
+-}
+-
+-static bool hsan_woe_ft_pair_ports(const struct hsan_woe *owner,
+-				   const struct net_device *ingress,
+-				   const struct net_device *egress)
+-{
+-	if (ingress == owner->ft_wlan)
+-		return hsan_pie_woe_endpoint(egress);
+-	return egress == owner->ft_wlan && hsan_pie_woe_endpoint(ingress);
+-}
+-
+-static bool hsan_woe_ft_admission(const struct hsan_woe *owner)
+-{
+-	return owner->ap_bound && owner->scheduler_online && owner->station.valid &&
+-	       owner->station.tx_enabled && owner->station.ptk_generation &&
+-	       !owner->quarantined && !owner->ft_wlan_closed && !owner->ft_lan_closed &&
+-	       !owner->static_cookie && !owner->static_used && !owner->reconnect.cookie;
+-}
+-
+-static bool hsan_woe_ft_admit(void *context, const struct net_device *ingress,
+-			      const struct net_device *egress)
+-{
+-	struct hsan_woe *owner = context;
+-	bool admitted;
+-
+-	mutex_lock(&woe_lock);
+-	admitted = hsan_woe_ft_admission(owner) && hsan_woe_ft_pair_ports(owner, ingress, egress);
+-	mutex_unlock(&woe_lock);
+-	return admitted;
+-}
+-
+-static void hsan_woe_ft_direction(struct hsan_woe_tcp_direction *direction,
+-				 const struct hsan_flow_ipv4_rule *rule,
+-				 const struct hsan_flow_ipv4_rule *reverse)
+-{
+-	direction->match = (struct hsan_woe_tcp_tuple) {
+-		.src_addr = rule->match.src_addr, .dst_addr = rule->match.dst_addr,
+-		.src_port = rule->match.src_port, .dst_port = rule->match.dst_port,
+-	};
+-	direction->edit = (struct hsan_woe_tcp_tuple) {
+-		.src_addr = rule->edit.src_addr, .dst_addr = rule->edit.dst_addr,
+-		.src_port = rule->edit.src_port, .dst_port = rule->edit.dst_port,
+-	};
+-	ether_addr_copy(direction->ingress_mac, reverse->src_mac);
+-	ether_addr_copy(direction->src_mac, rule->src_mac);
+-	ether_addr_copy(direction->dst_mac, rule->dst_mac);
+-}
+-
+-static int hsan_woe_ft_add_pair(void *context, const struct hsan_ft_path paths[2],
+-			       struct hsan_ft_hw_flow **hw)
+-{
+-	struct hsan_woe *owner = context;
+-	struct hsan_woe_tcp_pair pair = {};
+-	const struct hsan_flow_ipv4_rule *down, *up;
+-	unsigned int first;
+-	bool owned = false;
+-	int ret = -EBUSY;
+-
+-	*hw = NULL;
+-	mutex_lock(&woe_lock);
+-	if (owner->ft_hw.cookie || !hsan_woe_ft_admission(owner))
+-		goto unlock;
+-	ret = -EOPNOTSUPP;
+-	if (!hsan_woe_ft_pair_ports(owner, paths[0].ingress, paths[0].egress) ||
+-	    paths[0].ingress != paths[1].egress || paths[0].egress != paths[1].ingress)
+-		goto unlock;
+-	first = paths[0].ingress == owner->ft_wlan;
+-	down = paths[first].rule;
+-	up = paths[!first].rule;
+-	if (down->protocol != IPPROTO_TCP || up->protocol != IPPROTO_TCP ||
+-	    !ether_addr_equal(down->dst_mac, owner->station.mac) ||
+-	    !ether_addr_equal(down->src_mac, owner->ft_wlan->dev_addr) ||
+-	    !ether_addr_equal(up->src_mac, paths[first].ingress->dev_addr))
+-		goto unlock;
+-	hsan_woe_ft_direction(&pair.dir[0], down, up);
+-	hsan_woe_ft_direction(&pair.dir[1], up, down);
+-	pair.cookie = get_random_u64() ?: 1;
+-	ret = hsan_pie_woe_tcp_add(&pair, &owned, hsan_woe_watchdog_ready, owner);
+-	if (owned) {
+-		owner->ft_hw = (struct hsan_ft_hw_flow) {
+-			.cookie = pair.cookie,
+-			.generation = owner->station.ptk_generation,
+-			.first_direction = first,
+-		};
+-		*hw = &owner->ft_hw;
+-	}
+-	if (!ret && owned)
+-		dev_info(owner->wlan, "WOE flowtable cookie=%llu peer=%u PTK=%u pair installed\n",
+-			 pair.cookie, owner->station.main_peer, owner->ft_hw.generation);
+-unlock:
+-	mutex_unlock(&woe_lock);
+-	return ret;
+-}
+-
+-static int hsan_woe_ft_wait_quiet(struct hsan_woe *owner,
+-				  struct hsan_woe_retire_sample *after, const char *phase)
+-{
+-	struct hsan_woe_retire_sample before;
+-	ktime_t deadline = ktime_add_ms(ktime_get(), 1000);
+-	int ret;
+-
+-	while (ktime_before(ktime_get(), deadline)) {
+-		/* Retirement holds woe_lock against new A9 submissions. Service
+-		 * already queued hardware work while its workers wait on that lock.
+-		 */
+-		if (owner->scheduler_online && !owner->quarantined) {
+-			ret = hsan_woe_service_feedback(owner);
+-			if (ret)
+-				return ret;
+-			ret = hsan_woe_service_n2h(owner);
+-			if (ret < 0)
+-				return ret;
+-		}
+-		ret = hsan_woe_ring_sample_retirement(&owner->rings, owner->station.main_peer,
+-						     0, HSAN_WOE_BA_NEXT_SLOT, &before);
+-		if (ret && ret != -EAGAIN)
+-			return ret;
+-		usleep_range(1000, 2000);
+-		if (ret)
+-			continue;
+-		ret = hsan_woe_ring_sample_retirement(&owner->rings, owner->station.main_peer,
+-						     0, before.ba_slot, after);
+-		if (ret == -EAGAIN)
+-			continue;
+-		if (ret)
+-			return ret;
+-		if (hsan_woe_canary_queues_empty(&before) && hsan_woe_canary_queues_empty(after) &&
+-		    hsan_woe_canary_same_tx(&before, after))
+-			return 0;
+-	}
+-	hsan_woe_observe_queues(owner, phase, HSAN_WOE_BA_NEXT_SLOT, after);
+-	return -EBUSY;
+-}
+-
+-static int hsan_woe_ft_drain(struct hsan_woe *owner)
+-{
+-	struct hsan_woe_retire_sample after;
+-	int ret;
+-
+-	/* IFC/NAPT are withdrawn. Let MAC, release and BA cursors converge.
+-	 * Quark 2 retires the entire user's RX reorder state. The live STA
+-	 * still owns this BA session, its PTK and its persistent DMA pools.
+-	 */
+-	ret = hsan_woe_ft_wait_quiet(owner, &after, "flowtable drain deadline");
+-	if (ret)
+-		return ret;
+-	ret = hsan_woe_watchdog_ready(owner);
+-	if (ret)
+-		return ret;
+-	if (readl(owner->mailbox.scratch1))
+-		return -EBUSY;
+-	dev_info(owner->wlan,
+-		 "WOE flowtable cookie=%llu MAC/release/BA drain Quark scratch=00000000 BA=%#x station retained\n",
+-		 owner->ft_hw.cookie, after.ba_producer);
+-	return 0;
+-}
+-
+-static int hsan_woe_ft_remove_pair(void *context, struct hsan_ft_hw_flow *hw)
+-{
+-	struct hsan_woe *owner = context;
+-	int ret = -ENOENT;
+-
+-	mutex_lock(&woe_lock);
+-	if (hw != &owner->ft_hw || !hw->cookie)
+-		goto unlock;
+-	/* Blocking on woe_lock also holds AP-local WOE submissions here. */
+-	ret = hsan_pie_woe_static_tcp_remove(hw->cookie, hsan_woe_watchdog_ready, owner);
+-	if (ret)
+-		goto quarantine;
+-	if (!owner->station.valid || owner->station.ptk_generation != hw->generation) {
+-		ret = -ESTALE;
+-		goto quarantine;
+-	}
+-	ret = hsan_woe_ft_drain(owner);
+-	if (ret)
+-		goto quarantine;
+-	ret = hsan_pie_woe_static_tcp_finalize(hw->cookie, hsan_woe_watchdog_ready, owner);
+-	if (ret)
+-		goto quarantine;
+-	dev_info(owner->wlan, "WOE flowtable cookie=%llu PTK=%u pair retired\n",
+-		 hw->cookie, hw->generation);
+-	*hw = (struct hsan_ft_hw_flow) {};
+-	goto unlock;
+-
+-quarantine:
+-	WRITE_ONCE(owner->station.tx_enabled, false);
+-	owner->quarantined = true;
+-	hsan_woe_scheduler_stop(owner);
+-	dev_err(owner->wlan, "WOE flowtable cookie=%llu PTK=%u retirement failed: %d\n",
+-		hw->cookie, hw->generation, ret);
+-unlock:
+-	mutex_unlock(&woe_lock);
+-	return ret;
+-}
+-
+-static int hsan_woe_ft_stats(void *context, struct hsan_ft_hw_flow *hw,
+-			     unsigned int direction, struct hsan_ft_stats *stats)
+-{
+-	struct hsan_woe *owner = context;
+-	u64 packets, bytes;
+-	int ret = -ENOENT;
+-
+-	if (direction > 1)
+-		return -EINVAL;
+-	mutex_lock(&woe_lock);
+-	if (hw != &owner->ft_hw || !hw->cookie || owner->quarantined ||
+-	    hw->generation != owner->station.ptk_generation)
+-		goto unlock;
+-	ret = hsan_pie_woe_tcp_stats(hw->cookie, direction ^ hw->first_direction, &packets,
+-				     &bytes, hsan_woe_watchdog_ready, owner);
+-	if (!ret) {
+-		*stats = (struct hsan_ft_stats) {
+-			.packets = packets - hw->packets[direction],
+-			.bytes = bytes - hw->bytes[direction],
+-		};
+-		if (stats->packets)
+-			dev_info(owner->wlan,
+-				 "WOE flowtable cookie=%llu stats direction=%u frames=%llu raw_octets=%llu delta_frames=%llu delta_raw_octets=%llu\n",
+-				 hw->cookie, direction ^ hw->first_direction, packets, bytes,
+-				 stats->packets, stats->bytes);
+-		hw->packets[direction] = packets;
+-		hw->bytes[direction] = bytes;
+-	}
+-unlock:
+-	mutex_unlock(&woe_lock);
+-	return ret;
+-}
+-
+-static const struct hsan_ft_backend hsan_woe_ft_backend = {
+-	.ready = hsan_woe_ft_ready,
+-	.supports = hsan_woe_ft_supports,
+-	.admit = hsan_woe_ft_admit,
+-	.add_pair = hsan_woe_ft_add_pair,
+-	.remove_pair = hsan_woe_ft_remove_pair,
+-	.stats = hsan_woe_ft_stats,
+-};
+-
+-int hsan_woe_setup_tc(struct net_device *dev, enum tc_setup_type type, void *data)
+-{
+-	if (!smp_load_acquire(&woe.ft_initialized))
+-		return -EOPNOTSUPP;
+-	return hsan_ft_setup_tc(&woe.ft, dev, type, data);
+-}
+-
+-static bool hsan_woe_ft_gate(struct net_device *dev, bool closed)
+-{
+-	bool handled = false;
+-
+-	mutex_lock(&woe_lock);
+-	if (dev == woe.ft_wlan) {
+-		woe.ft_wlan_closed = closed;
+-		handled = true;
+-	} else if (hsan_pie_woe_endpoint(dev)) {
+-		woe.ft_lan_closed = closed;
+-		handled = true;
+-	}
+-	mutex_unlock(&woe_lock);
+-	return handled;
+-}
+-
+-int hsan_woe_ft_quiesce(struct net_device *dev)
+-{
+-	if (!dev || !smp_load_acquire(&woe.ft_initialized) || !hsan_woe_ft_gate(dev, true))
+-		return 0;
+-	return hsan_ft_quiesce(&woe.ft, dev);
+-}
+-
+-void hsan_woe_ft_resume(struct net_device *dev)
+-{
+-	if (dev && smp_load_acquire(&woe.ft_initialized))
+-		hsan_woe_ft_gate(dev, false);
+-}
+-#endif
+-
+-static void hsan_woe_canary_hw_sample(const struct hsan_woe_retire_sample *sample,
+-				    struct hsan_woe_ba_hw_sample *ba)
+-{
+-	/* On HBMB, the DDR-backed XOE command and MQOE DMA address coincide. */
+-	*ba = (struct hsan_woe_ba_hw_sample) {
+-		.mac_base = sample->ba_mac,
+-		.quark_base = sample->ba_mqoe,
+-		.depth = sample->ba_depth,
+-		.producer = sample->ba_producer,
+-		.consumer = sample->ba_consumer,
+-	};
+-}
+-
+-static bool hsan_woe_canary_identity(const struct hsan_woe_canary_arm *arm)
+-{
+-	return woe.station.valid && woe.station.main_peer == arm->peer &&
+-	       woe.station.link_peer == arm->link && woe.station.ptk_generation == arm->generation &&
+-	       ether_addr_equal(woe.station.mac, arm->mac);
+-}
+-
+-int hsan_woe_canary_arm(struct device *wlan, u64 cookie)
+-{
+-	struct hsan_woe_canary_arm *arm = &woe.canary;
+-	int ret = -ENOENT;
+-
+-	if (!cookie)
+-		return -EINVAL;
+-	mutex_lock(&woe_lock);
+-	if (woe.wlan != wlan || !woe.station.valid || !woe.station.tx_enabled ||
+-	    !woe.scheduler_online || woe.quarantined || woe.static_cookie != cookie ||
+-	    !woe.static_ptk_generation || woe.static_ptk_generation != woe.station.ptk_generation)
+-		goto unlock;
+-	arm->cookie = 0;
+-	ret = hsan_woe_observe_queues(&woe, "canary-arm", HSAN_WOE_BA_NEXT_SLOT, &arm->before);
+-	if (ret)
+-		goto unlock;
+-	if (!hsan_woe_canary_queues_empty(&arm->before)) {
+-		ret = -EBUSY;
+-		goto unlock;
+-	}
+-	arm->cookie = cookie;
+-	arm->generation = woe.static_ptk_generation;
+-	arm->peer = woe.station.main_peer;
+-	arm->link = woe.station.link_peer;
+-	ether_addr_copy(arm->mac, woe.station.mac);
+-	dev_info(wlan, "WOE canary armed cookie=%llu peer=%u link=%u PTK=%u TID=0 slot=%u producer=%#x\n",
+-		 cookie, arm->peer, arm->link, arm->generation, arm->before.ba_slot,
+-		 arm->before.ba_producer);
+-unlock:
+-	mutex_unlock(&woe_lock);
+-	return ret;
+-}
+-
+-static bool hsan_woe_canary_one_submission(const struct hsan_woe_retire_sample *before,
+-					  const struct hsan_woe_retire_sample *after)
+-{
+-	u32 tx = before->tid[0].msdu_tx;
+-	u16 depth = BIT(FIELD_GET(GENMASK(19, 16), tx));
+-	unsigned int tid;
+-
+-	if (depth < 2 || ((u16)tx & ~(WOE_CANARY_PHASE | (depth - 1))) ||
+-	    (u16)after->tid[0].msdu_tx != hsan_woe_canary_next(tx, depth))
+-		return false;
+-	for (tid = 1; tid < ARRAY_SIZE(before->tid); tid++)
+-		if ((u16)before->tid[tid].msdu_tx != (u16)after->tid[tid].msdu_tx)
+-			return false;
+-	return true;
+-}
+-
+-static int hsan_woe_canary_capture(const struct hsan_woe_canary_arm *arm,
+-				  struct hsan_woe_ba_completion *completion)
+-{
+-	const struct hsan_woe_retire_sample *before = &arm->before;
+-	struct hsan_woe_retire_sample after;
+-	u32 info;
+-	int ret;
+-
+-	ret = hsan_woe_observe_queues(&woe, "canary-completion", before->ba_slot, &after);
+-	if (ret)
+-		return ret;
+-	info = le32_to_cpu(after.ba_row[3]);
+-	if (after.ba_producer != hsan_woe_canary_next(before->ba_producer, before->ba_depth) ||
+-	    !hsan_woe_canary_one_submission(before, &after) ||
+-	    (FIELD_GET(WOE_CANARY_BA_PEER, info) != arm->peer &&
+-	     FIELD_GET(WOE_CANARY_BA_PEER, info) != arm->link) ||
+-	    FIELD_GET(WOE_CANARY_BA_TID, info) ||
+-	    !memcmp(before->ba_row, after.ba_row, sizeof(after.ba_row)))
+-		return -ESTALE;
+-	hsan_woe_canary_hw_sample(before, &completion->before);
+-	hsan_woe_canary_hw_sample(&after, &completion->after);
+-	completion->ptk_generation = arm->generation;
+-	completion->link_peer = arm->link;
+-	completion->tid = 0;
+-	memcpy(completion->old_row, before->ba_row, sizeof(completion->old_row));
+-	memcpy(completion->dma_row, after.ba_row, sizeof(completion->dma_row));
+-	return 0;
+-}
+-
+-struct hsan_woe_canary_retirement {
+-	const struct hsan_woe_canary_arm *arm;
+-	struct hsan_woe_retire_sample quiet;
+-	u64 retired_flow;
+-	u8 last_wcpu_cookie;
+-};
+-
+-static int hsan_woe_canary_check_retired(void *context,
+-					const struct hsan_woe_ba_completion *completion,
+-					struct hsan_woe_ba_hw_sample *hardware)
+-{
+-	struct hsan_woe_canary_retirement *proof = context;
+-	const struct hsan_woe_canary_arm *arm = proof->arm;
+-	struct hsan_woe_retire_sample before, after;
+-	u16 slot = arm->before.ba_slot;
+-	u8 cookie;
+-	int ret;
+-
+-	lockdep_assert_held(&woe_lock);
+-	if (!proof->retired_flow || woe.static_cookie || woe.station.tx_enabled ||
+-	    woe.scheduler_online || woe.quarantined || !hsan_woe_canary_identity(arm) ||
+-	    completion->ptk_generation != arm->generation || completion->link_peer != arm->link)
+-		return -ESTALE;
+-	ret = hsan_woe_observe_queues(&woe, "canary-before-0x13de", slot, &before);
+-	if (ret)
+-		return ret;
+-	ret = hsan_woe_wcpu_query_empty(woe.wlan, arm->mac, &cookie);
+-	if (ret)
+-		return ret;
+-	if (cookie == proof->last_wcpu_cookie)
+-		return -ESTALE;
+-	ret = hsan_woe_observe_queues(&woe, "canary-after-0x13de", slot, &after);
+-	if (ret)
+-		return ret;
+-	if (!hsan_woe_canary_queues_empty(&after) ||
+-	    !hsan_woe_canary_one_submission(&arm->before, &after) ||
+-	    !hsan_woe_canary_same_queues(&before, &after))
+-		return -EBUSY;
+-	/* RX has its own completion pool and can drain between the two checks. */
+-	if (proof->quiet.ba_depth && !hsan_woe_canary_same_tx(&proof->quiet, &after))
+-		return -EBUSY;
+-	proof->quiet = after;
+-	proof->last_wcpu_cookie = cookie;
+-	hsan_woe_canary_hw_sample(&after, hardware);
+-	dev_info(woe.wlan, "WOE canary cookie=%llu slot=%u PTK=%u stable WCPU 0x13de cookie=%u\n",
+-		 proof->retired_flow, slot, arm->generation, cookie);
+-	return 0;
+-}
+-
+-int hsan_woe_canary_remove(struct device *wlan, u64 cookie)
+-{
+-	struct hsan_woe_canary_arm *arm = &woe.canary;
+-	struct hsan_woe_canary_retirement proof = { .arm = arm };
+-	struct hsan_woe_ba_completion completion;
+-	struct hsan_woe_ba_canary_trace trace = {};
+-	unsigned int tid;
+-	int captured, ret = -ENOENT;
+-
+-	if (!cookie)
+-		return -EINVAL;
+-	mutex_lock(&woe_lock);
+-	if (woe.wlan != wlan || woe.quarantined || cookie != woe.static_cookie ||
+-	    cookie != arm->cookie || woe.static_ptk_generation != arm->generation ||
+-	    !woe.station.tx_enabled || !hsan_woe_canary_identity(arm))
+-		goto unlock;
+-	captured = hsan_woe_canary_capture(arm, &completion);
+-	ret = hsan_woe_sta_block_locked(wlan, arm->peer, &proof.last_wcpu_cookie);
+-	if (ret)
+-		goto unlock;
+-	if (captured) {
+-		ret = captured;
+-		dev_info(wlan, "WOE canary cookie=%llu completion evidence err=%d\n", cookie, ret);
+-		goto unlock;
+-	}
+-	proof.retired_flow = cookie;
+-	ret = hsan_woe_pool_canary(&woe.pool, &completion, hsan_woe_canary_check_retired,
+-				  &proof, WOE_CANARY_WAIT_MS, &trace);
+-	if (woe.pool.quarantined)
+-		woe.quarantined = true;
+-	if (!ret) {
+-		woe.reconnect.cookie = cookie;
+-		woe.reconnect.generation = arm->generation;
+-		woe.reconnect.ba_cursor = completion.after.producer;
+-		for (tid = 0; tid < ARRAY_SIZE(woe.reconnect.msdu_producer); tid++)
+-			woe.reconnect.msdu_producer[tid] = proof.quiet.tid[tid].msdu_tx;
+-	}
+-	dev_info(wlan,
+-		 "WOE canary cookie=%llu PTK=%u slot=%u result=%d wrote=%llu checked=%llu original=%16phN pattern=%16phN immediate=%16phN delayed=%16phN\n",
+-		 cookie, arm->generation, trace.slot, ret, trace.written_ns, trace.checked_ns,
+-		 trace.original, trace.canary, trace.immediate, trace.delayed);
+-unlock:
+-	mutex_unlock(&woe_lock);
+-	return ret;
+-}
+-
+-static int hsan_woe_clear_words(u16 id, unsigned int byte_offset, unsigned int count)
+-{
+-	const struct hsan_woe_table *table = hsan_woe_pool_table(&woe.pool, id);
+-	const u32 zero[4] = {};
+-	unsigned int word;
+-	int ret;
+-
+-	if (!table || !count || count > ARRAY_SIZE(zero))
+-		return -EINVAL;
+-	ret = hsan_woe_cop_write_table(&woe.cop, id, byte_offset, zero, count);
+-	if (ret)
+-		return ret;
+-	for (word = 0; word < count; word++)
+-		if (readl(table->base + byte_offset + word * sizeof(u32)))
+-			return -EIO;
+-	return 0;
+-}
+-
+-static int hsan_woe_reconnect_quiet(const char *phase)
+-{
+-	struct hsan_woe_retire_sample before, after;
+-	unsigned int tid, attempt;
+-	int ret;
+-
+-	for (attempt = 0; attempt < 5; attempt++) {
+-		ret = hsan_woe_ring_sample_retirement(&woe.rings, woe.station.main_peer, 0,
+-						     HSAN_WOE_BA_NEXT_SLOT, &before);
+-		if (ret && ret != -EAGAIN)
+-			return ret;
+-		usleep_range(1000, 2000);
+-		if (ret)
+-			continue;
+-		ret = hsan_woe_ring_sample_retirement(&woe.rings, woe.station.main_peer, 0,
+-						     before.ba_slot, &after);
+-		if (ret == -EAGAIN)
+-			continue;
+-		if (ret)
+-			return ret;
+-		if (after.ba_producer != woe.reconnect.ba_cursor)
+-			return -ESTALE;
+-		for (tid = 0; tid < ARRAY_SIZE(after.tid); tid++)
+-			if ((u16)after.tid[tid].msdu_tx != woe.reconnect.msdu_producer[tid])
+-				return -ESTALE;
+-		if (hsan_woe_canary_queues_empty(&after) &&
+-		    hsan_woe_canary_same_queues(&before, &after)) {
+-			hsan_woe_log_queues(&woe, phase, &after);
+-			return 0;
+-		}
+-	}
+-	return -EBUSY;
+-}
+-
+-static int hsan_woe_reconnect_discard_n2h(void)
+-{
+-	u8 message[HSAN_WOE_N2H_BYTES];
+-	unsigned int count;
+-	int ret;
+-
+-	/* No old station notification may cross into the next use of this peer. */
+-	for (count = 0; count < WOE_REUSE_N2H_LIMIT; count++) {
+-		ret = hsan_woe_cop_pop_n2h(&woe.cop, message);
+-		if (ret == -ENODATA) {
+-			dev_info(woe.wlan, "WOE retired generation discarded %u residual N2H notifications\n",
+-				 count);
+-			return 0;
+-		}
+-		if (ret)
+-			return ret;
+-	}
+-	return -EBUSY;
+-}
+-
+-#if IS_BUILTIN(CONFIG_HSAN_TG1_WIFI) && IS_BUILTIN(CONFIG_NF_FLOW_TABLE)
+-static int hsan_woe_stage_generic_reconnect(void)
+-{
+-	struct hsan_woe_retire_sample sample;
+-	unsigned int tid, attempt;
+-	int ret;
+-
+-	if (woe.ft_hw.cookie || hsan_pie_woe_tcp_ready())
+-		return -EBUSY;
+-	for (attempt = 0; attempt < 5; attempt++) {
+-		ret = hsan_woe_ring_sample_retirement(&woe.rings, woe.station.main_peer, 0,
+-						     HSAN_WOE_BA_NEXT_SLOT, &sample);
+-		if (ret && ret != -EAGAIN)
+-			return ret;
+-		if (!ret && hsan_woe_canary_queues_empty(&sample)) {
+-			woe.reconnect.generic = true;
+-			woe.reconnect.generation = woe.station.ptk_generation;
+-			woe.reconnect.ba_cursor = sample.ba_producer;
+-			for (tid = 0; tid < ARRAY_SIZE(sample.tid); tid++)
+-				woe.reconnect.msdu_producer[tid] = sample.tid[tid].msdu_tx;
+-			return 0;
+-		}
+-		usleep_range(1000, 2000);
+-	}
+-	return -EBUSY;
+-}
+-#endif
+-
+-int hsan_woe_sta_remove(struct device *wlan, u16 main_peer)
+-{
+-	int ret = 0;
+-
+-	mutex_lock(&woe_lock);
+-	if (woe.wlan != wlan || !woe.station.valid || woe.station.main_peer != main_peer)
+-		goto unlock;
+-	ret = hsan_woe_sta_block_locked(wlan, main_peer, NULL);
+-	if (ret)
+-		goto quarantine;
+-
+-	smp_store_release(&woe.station.valid, false);
+-	synchronize_rcu();
+-#if IS_BUILTIN(CONFIG_HSAN_TG1_WIFI) && IS_BUILTIN(CONFIG_NF_FLOW_TABLE)
+-	if (!woe.reconnect.cookie && !woe.static_used && woe.ft_wlan_closed) {
+-		ret = hsan_woe_stage_generic_reconnect();
+-		if (ret)
+-			goto quarantine;
+-	}
+-#endif
+-	if (!woe.reconnect.cookie && !woe.reconnect.generic) {
+-		ret = hsan_woe_clear_words(WOE_REUSE_USER_TABLE, 0, 4);
+-		if (ret)
+-			goto quarantine;
+-		goto unlock;
+-	}
+-	if (woe.quarantined || woe.static_cookie ||
+-	    woe.reconnect.generation != woe.station.ptk_generation) {
+-		ret = -ESTALE;
+-		goto quarantine;
+-	}
+-	ret = hsan_pie_woe_station_remove(woe.station.mac, 0, BIT(1), 0,
+-					  hsan_woe_watchdog_ready, &woe);
+-	if (ret)
+-		goto quarantine;
+-	ret = hsan_woe_reconnect_quiet("reconnect-before-fw-delete");
+-	if (ret)
+-		goto quarantine;
+-	woe.reconnect.waiting_fw_delete = true;
+-	dev_info(wlan, "WOE peer %u PTK %u cookie=%llu generic=%u awaiting HCC DEL_STA acknowledgement\n",
+-		 main_peer, woe.reconnect.generation, woe.reconnect.cookie, woe.reconnect.generic);
+-	goto unlock;
+-
+-quarantine:
+-	woe.quarantined = true;
+-	dev_err(wlan, "WOE peer %u delete preparation failed: %d\n", main_peer, ret);
+-unlock:
+-	mutex_unlock(&woe_lock);
+-	return ret;
+-}
+-
+-int hsan_woe_sta_fw_deleted(struct device *wlan, u16 main_peer, const u8 *mac)
+-{
+-	const struct hsan_woe_table *links;
+-	unsigned int tid, link_offset = main_peer * sizeof(u32);
+-	int ret = 0;
+-
+-	if (!mac)
+-		return -EINVAL;
+-	mutex_lock(&woe_lock);
+-	if (woe.wlan != wlan || (!woe.reconnect.cookie && !woe.reconnect.generic))
+-		goto unlock;
+-	if (!woe.reconnect.waiting_fw_delete || woe.quarantined ||
+-	    !woe.station_used || woe.station.valid || woe.station.tx_enabled ||
+-	    woe.station.main_peer != main_peer || !ether_addr_equal(woe.station.mac, mac) ||
+-	    woe.station.ptk_generation != woe.reconnect.generation) {
+-		ret = -ESTALE;
+-		goto quarantine;
+-	}
+-	ret = hsan_woe_reconnect_quiet("reconnect-after-fw-delete");
+-	if (ret)
+-		goto quarantine;
+-	links = hsan_woe_pool_table(&woe.pool, WOE_REUSE_LINK_TABLE);
+-	if (!links || links->stride != sizeof(u32) || main_peer >= links->depth ||
+-	    ioread32be(links->base + link_offset) != WOE_REUSE_BLOCKED_LINK) {
+-		ret = -ESTALE;
+-		goto quarantine;
+-	}
+-	if (woe.reconnect.cookie) {
+-		ret = hsan_pie_woe_static_tcp_finalize(woe.reconnect.cookie,
+-						       hsan_woe_watchdog_ready, &woe);
+-		if (ret)
+-			goto quarantine;
+-	}
+-	ret = hsan_woe_clear_words(WOE_REUSE_LINK_TABLE, link_offset, 1);
+-	if (ret)
+-		goto quarantine;
+-	ret = hsan_woe_clear_words(WOE_REUSE_USER_TABLE, 0, 4);
+-	if (ret)
+-		goto quarantine;
+-	for (tid = 0; tid < HSAN_WOE_TIDS; tid++) {
+-		ret = hsan_woe_clear_words(WOE_REUSE_REORDER_TABLE, tid * 4 * sizeof(u32), 4);
+-		if (ret)
+-			goto quarantine;
+-	}
+-	ret = hsan_pie_woe_rx_drained(hsan_woe_watchdog_ready, &woe);
+-	if (ret)
+-		goto quarantine;
+-	ret = hsan_woe_reconnect_quiet("reconnect-before-release");
+-	if (ret)
+-		goto quarantine;
+-	ret = hsan_woe_reconnect_discard_n2h();
+-	if (ret)
+-		goto quarantine;
+-	cancel_work(&woe.schedule_work);
+-	cancel_work(&woe.feedback_work);
+-	synchronize_rcu();
+-	woe.retired_generation = woe.reconnect.generation;
+-	woe.reused_station = true;
+-	WRITE_ONCE(woe.rekey_generation, 0);
+-	woe.rekey_verified = false;
+-	dev_info(wlan, "WOE HCC DEL_STA acknowledged peer %u PTK %u cookie=%llu resources available\n",
+-		 main_peer, woe.retired_generation, woe.reconnect.cookie);
+-	woe.reconnect = (struct hsan_woe_reconnect) {};
+-	woe.station_used = false;
+-	goto unlock;
+-
+-quarantine:
+-	woe.quarantined = true;
+-	dev_err(wlan, "WOE peer %u reuse quarantine after HCC DEL_STA: %d\n", main_peer, ret);
+-unlock:
+-	mutex_unlock(&woe_lock);
+-	return ret;
+-}
+-
+-int hsan_woe_xmit(struct device *wlan, struct sk_buff *skb,
+-		   u16 main_peer, u32 ptk_generation, u8 tid)
+-{
+-	const struct hsan_woe_tx_peer peer = {};
+-	int ret = -ENODEV;
+-
+-	mutex_lock(&woe_lock);
+-	if (woe.wlan == wlan && woe.station.valid && woe.station.tx_enabled &&
+-	    !woe.quarantined && woe.station.main_peer == main_peer &&
+-	    woe.station.ptk_generation == ptk_generation)
+-		ret = hsan_pie_woe_xmit(skb, &peer, tid);
+-	mutex_unlock(&woe_lock);
+-	return ret;
+-}
+-
+-MODULE_FIRMWARE(HBMB_WOE_FIRMWARE);
++// SPDX-License-Identifier: GPL-2.0-only
++#include <linux/bitops.h>
++#include <linux/bitfield.h>
++#include <linux/delay.h>
++#include <linux/device.h>
++#include <linux/etherdevice.h>
++#include <linux/firmware.h>
++#include <linux/hsan-woe-static.h>
++#include <linux/hsan-woe.h>
++#include <linux/in.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/ktime.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of_address.h>
++#include <linux/platform_device.h>
++#include <linux/random.h>
++#include <linux/rcupdate.h>
++#include <linux/slab.h>
++#include <linux/skbuff.h>
++#include <linux/swab.h>
++#include <linux/unaligned.h>
++#include <linux/vmalloc.h>
++#include <linux/workqueue.h>
++
++#include "hsan-fermion-prepare.h"
++#include "hsan-fermion-reloc.h"
++#include "hsan-fermion-start.h"
++#include "hsan-woe-cop-mailbox.h"
++#include "hsan-woe-flush.h"
++#include "hsan-woe-pool-canary.h"
++#include "hsan-woe-ring.h"
++#include "hsan-woe-tx.h"
++#include "woe-station.h"
++
++#if IS_BUILTIN(CONFIG_HSAN_TG1_WIFI) && IS_BUILTIN(CONFIG_NF_FLOW_TABLE)
++#include "hsan-flow-rule.h"
++#include "hsan-ft.h"
++#endif
++
++#define HBMB_WOE_FIRMWARE	"hsan/fermion-woe.bin"
++#define HBMB_LSW_CRG_STATUS	0x14980024
++#define HBMB_WATCHDOG		0x10128000
++#define HBMB_WATCHDOG_MIN_COUNT	0x72000000
++#define QUARK_SCRATCH0		0x0630
++#define QUARK_SCRATCH1		0x0634
++#define QUARK_IRQ_STATUS	0x0700
++#define QUARK_IRQ_ENABLE	0x0704
++#define QUARK_IRQ_ENABLE_LO	0x0824
++#define QUARK_IRQ_ENABLE_HI	0x0854
++#define QUARK_COLD_STATUS	0x000c7fff
++#define QUARK_THREAD_WAIT_MASK	0x000c7fff
++#define QUARK_REFILL_WAIT	0x000814fe
++#define WOE_MAC_BA_PRODUCER	0x44504
++#define WOE_MAC_BA_CONSUMER	0x44088
++#define WOE_MQOE_TIMEOUT_STATUS	0x800
++#define WOE_MQOE_TIMEOUT_MASK	0x808
++#define WOE_MQOE_TIMEOUT_BIT	BIT(0)
++#define WOE_SCHED_BATCH		5
++#define WOE_SCHED_MAX_BATCHES	64
++#define WOE_SCHED_BAND1		1
++#define WOE_SCHED_AP_VAP	2
++#define WOE_SCHED_N2H_TX_BA	0x10
++#define WOE_SCHED_N2H_HAVE_DATA	0x11
++#define WOE_SCHED_TXQ_TABLE	1033
++#define WOE_SCHED_TXQ_ACTIVE	0x10
++#define WOE_SCHED_REARM_BAND1	0x000c0100
++#define WOE_SCHED_FEEDBACK_VALID BIT(0)
++#define WOE_SCHED_FEEDBACK_STATE GENMASK(19, 16)
++#define WOE_SCHED_FEEDBACK_BAND	GENMASK(21, 20)
++#define WOE_SCHED_FEEDBACK_VAP	GENMASK(27, 22)
++#define WOE_CANARY_PHASE	BIT(15)
++#define WOE_CANARY_BA_PEER	GENMASK(11, 0)
++#define WOE_CANARY_BA_TID	GENMASK(15, 12)
++#define WOE_CANARY_WAIT_MS	500
++#define WOE_REUSE_LINK_TABLE	777
++#define WOE_REUSE_USER_TABLE	778
++#define WOE_REUSE_TX_PN_TABLE	780
++#define WOE_REUSE_TX_SEQ_TABLE	781
++#define WOE_REUSE_REORDER_TABLE	789
++#define WOE_REUSE_BLOCKED_LINK	0xa8000100
++#define WOE_REUSE_CLEAR_RX_PN	0x000e0000
++#define WOE_REUSE_N2H_LIMIT	64
++
++struct hsan_woe_canary_arm {
++	struct hsan_woe_retire_sample before;
++	u64 cookie;
++	u32 generation;
++	u16 peer;
++	u16 link;
++	u8 mac[ETH_ALEN];
++};
++
++struct hsan_woe_reconnect {
++	u64 cookie;
++	u32 generation;
++	u16 ba_cursor;
++	u16 msdu_producer[HSAN_WOE_TIDS];
++	bool generic;
++	bool waiting_fw_delete;
++};
++
++#if IS_BUILTIN(CONFIG_HSAN_TG1_WIFI) && IS_BUILTIN(CONFIG_NF_FLOW_TABLE)
++struct hsan_ft_hw_flow {
++	struct list_head list;
++	u64 cookie;
++	u64 packets[2];
++	u64 bytes[2];
++	u32 generation;
++	u8 first_direction;
++	bool withdrawn;
++};
++
++struct hsan_woe;
++static const struct hsan_ft_backend hsan_woe_ft_backend;
++static int hsan_woe_ft_wait_quiet(struct hsan_woe *owner,
++				  struct hsan_woe_retire_sample *after, const char *phase);
++#endif
++
++struct hsan_woe {
++	struct device *wlan;
++	void __iomem *watchdog;
++	void __iomem *pfe_vap;
++	struct hsan_fermion_imem imem;
++	struct hsan_woe_region sram;
++	struct hsan_woe_region ddr;
++	struct hsan_woe_pool pool;
++	struct hsan_woe_rings rings;
++	struct hsan_woe_cop_mailbox cop;
++	struct hsan_woe_mailbox mailbox;
++	struct hsan_woe_station station;
++	hsan_woe_receive_t receive;
++	int (*schedule_notify)(void *context, u16 peer, u8 tid);
++	void (*tx_ba_request)(void *context, u16 peer, u32 ptk_generation, u8 tid);
++	void *rx_context;
++	void __iomem *schedule_request;
++	struct work_struct schedule_work;
++	struct work_struct feedback_work;
++	int mqoe_irq;
++	unsigned int schedule_batches;
++	u32 schedule_irqs;
++	u32 schedule_messages;
++	u32 schedule_tx_ba;
++	u32 schedule_wakes;
++	u32 schedule_rearms;
++	u32 schedule_idle_acks;
++	u32 schedule_ignored;
++	u64 static_cookie;
++	u32 static_ptk_generation;
++	struct hsan_woe_canary_arm canary;
++	struct hsan_woe_reconnect reconnect;
++	u32 retired_generation;
++	u32 rekey_generation;
++	bool rekey_verified;
++	bool static_used;
++	bool reused_station;
++#if IS_BUILTIN(CONFIG_HSAN_TG1_WIFI) && IS_BUILTIN(CONFIG_NF_FLOW_TABLE)
++	struct hsan_ft ft;
++	struct list_head ft_flows;
++	bool ft_tx_pending;
++	struct net_device *ft_wlan;
++	bool ft_initialized;
++	bool ft_wlan_closed;
++	bool ft_lan_closed;
++#endif
++	u32 rx_samples;
++	u32 rx_ethernet_samples;
++	bool running;
++	bool host_verified;
++	bool mailbox_verified;
++	bool station_used;
++	bool ap_bound;
++	bool scheduler_online;
++	bool schedule_rearm_pending;
++	bool quarantined;
++};
++
++static DEFINE_MUTEX(woe_lock);
++static DEFINE_MUTEX(woe_cop_lock);
++static struct hsan_woe woe;
++
++static irqreturn_t hsan_woe_schedule_irq(int irq, void *context);
++static void hsan_woe_schedule_work(struct work_struct *work);
++static void hsan_woe_feedback_work(struct work_struct *work);
++static void hsan_woe_scheduler_stop(struct hsan_woe *owner);
++static int hsan_woe_msg_high(struct hsan_woe *owner, u32 command,
++			     const u32 payload[HSAN_WOE_TIDS]);
++static int hsan_woe_clear_words(u16 id, unsigned int byte_offset, unsigned int count);
++
++/* The serial qualification feeds through dw_wdt before every operation. */
++static int hsan_woe_watchdog_ready(void *context)
++{
++	struct hsan_woe *owner = context;
++	u32 control = readl(owner->watchdog);
++	u32 timeout = readl(owner->watchdog + 4);
++	u32 count = readl(owner->watchdog + 8);
++
++	if (!(control & BIT(0)) || timeout != 0xf ||
++	    count < HBMB_WATCHDOG_MIN_COUNT || count > BIT(31)) {
++		dev_err(owner->wlan, "WOE watchdog gate CR=%#x TORR=%#x CCVR=%#x\n",
++			control, timeout, count);
++		return -EAGAIN;
++	}
++	return 0;
++}
++
++static int hsan_woe_map(struct hsan_woe *owner, void __iomem *wlan_regs)
++{
++	struct device *dev = owner->wlan;
++	struct platform_device *pdev = to_platform_device(dev);
++	struct device_node *node;
++	struct resource ddr, *sram;
++	int ret;
++
++	node = of_parse_phandle(dev->of_node, "hisilicon,woe-memory-region", 0);
++	if (!node)
++		return -ENODEV;
++	ret = of_address_to_resource(node, 0, &ddr);
++	if (!ret && !of_property_present(node, "no-map"))
++		ret = -EINVAL;
++	of_node_put(node);
++	if (ret)
++		return ret;
++	if (ddr.start != 0x99800000 || resource_size(&ddr) != 0x400000)
++		return -EINVAL;
++	sram = platform_get_resource_byname(pdev, IORESOURCE_MEM, "cop-sram");
++	if (!sram || sram->start != 0x17500000 || resource_size(sram) != 0x25800)
++		return -EINVAL;
++
++	owner->ddr = (struct hsan_woe_region) {
++		.base = devm_ioremap(dev, ddr.start, resource_size(&ddr)),
++		.physical = ddr.start,
++		.length = resource_size(&ddr),
++	};
++	owner->sram = (struct hsan_woe_region) {
++		.base = devm_ioremap_resource(dev, sram),
++		.physical = sram->start,
++		.length = resource_size(sram),
++	};
++	owner->watchdog = devm_ioremap(dev, HBMB_WATCHDOG, 12);
++	owner->imem.lsw_crg = devm_ioremap(dev, HBMB_LSW_CRG_STATUS, 8);
++	if (!owner->ddr.base || !owner->watchdog || !owner->imem.lsw_crg)
++		return -ENOMEM;
++	if (IS_ERR(owner->sram.base))
++		return PTR_ERR(owner->sram.base);
++
++	owner->imem.quark_regs = devm_platform_ioremap_resource_byname(pdev, "quark");
++	if (IS_ERR(owner->imem.quark_regs))
++		return PTR_ERR(owner->imem.quark_regs);
++	owner->imem.quark_mem = devm_platform_ioremap_resource_byname(pdev, "quark-imem");
++	if (IS_ERR(owner->imem.quark_mem))
++		return PTR_ERR(owner->imem.quark_mem);
++	owner->rings.cop_regs = devm_platform_ioremap_resource_byname(pdev, "cop");
++	if (IS_ERR(owner->rings.cop_regs))
++		return PTR_ERR(owner->rings.cop_regs);
++	owner->rings.mqoe_regs = devm_platform_ioremap_resource_byname(pdev, "mqoe");
++	if (IS_ERR(owner->rings.mqoe_regs))
++		return PTR_ERR(owner->rings.mqoe_regs);
++	owner->rings.eps_map = devm_platform_ioremap_resource_byname(pdev, "woe-eps");
++	if (IS_ERR(owner->rings.eps_map))
++		return PTR_ERR(owner->rings.eps_map);
++	owner->rings.pub = devm_platform_ioremap_resource_byname(pdev, "woe-pub");
++	if (IS_ERR(owner->rings.pub))
++		return PTR_ERR(owner->rings.pub);
++	owner->pfe_vap = devm_platform_ioremap_resource_byname(pdev, "woe-vap");
++	if (IS_ERR(owner->pfe_vap))
++		return PTR_ERR(owner->pfe_vap);
++
++	owner->pool.owner_lock = &woe_lock;
++	owner->imem.owner_lock = &woe_lock;
++	owner->imem.watchdog_ready = hsan_woe_watchdog_ready;
++	owner->imem.watchdog_context = owner;
++	owner->rings.pool = &owner->pool;
++	owner->rings.wlan_regs = wlan_regs;
++	owner->rings.watchdog_ready = hsan_woe_watchdog_ready;
++	owner->rings.watchdog_context = owner;
++	return 0;
++}
++
++static int hsan_woe_request_mqoe_irq(struct hsan_woe *owner)
++{
++	struct platform_device *pdev = to_platform_device(owner->wlan);
++	int irq;
++
++	irq = platform_get_irq_byname(pdev, "woe-mqoe");
++	if (irq < 0)
++		return irq;
++	owner->mqoe_irq = irq;
++	INIT_WORK(&owner->schedule_work, hsan_woe_schedule_work);
++	INIT_WORK(&owner->feedback_work, hsan_woe_feedback_work);
++	return devm_request_threaded_irq(&pdev->dev, irq, NULL, hsan_woe_schedule_irq,
++					 IRQF_ONESHOT | IRQF_NO_AUTOEN, "hsan-woe-mqoe", owner);
++}
++
++static int hsan_woe_quark_cold(void *context)
++{
++	struct hsan_woe *owner = context;
++	struct hsan_fermion_imem_status status;
++	unsigned int thread;
++	int ret;
++
++	ret = hsan_fermion_imem_snapshot(&owner->imem, &status);
++	if (ret)
++		return ret;
++	if (!status.threads_sampled ||
++	    readl(owner->imem.quark_regs + QUARK_SCRATCH1))
++		return -EBUSY;
++	for (thread = 0; thread < HSAN_FERMION_THREADS; thread++)
++		if (status.status[thread] != QUARK_COLD_STATUS || status.pc[thread])
++			return -EBUSY;
++	return 0;
++}
++
++static int hsan_woe_launch_ready(void *context)
++{
++	struct hsan_woe *owner = context;
++	int ret = hsan_woe_quark_cold(owner);
++
++	return ret ? ret : hsan_woe_ring_verify(&owner->rings);
++}
++
++static int hsan_woe_load_imem(struct hsan_woe *owner, u8 *image,
++			     const struct hsan_fermion_symbol_map *symbols)
++{
++	unsigned int offset;
++	int ret;
++
++	ret = hsan_fermion_relocate(image, HSAN_FERMION_WOE_IMEM_BYTES, symbols);
++	if (ret)
++		return ret;
++	ret = hsan_fermion_verify_imem(image, HSAN_FERMION_WOE_IMEM_BYTES);
++	if (ret)
++		return ret;
++	ret = hsan_woe_quark_cold(owner);
++	if (ret)
++		return ret;
++
++	for (offset = 0; offset < HSAN_FERMION_WOE_IMEM_BYTES; offset += sizeof(u32))
++		writel_relaxed(get_unaligned_be32(image + offset), owner->imem.quark_mem + offset);
++	wmb();
++	for (offset = 0; offset < HSAN_FERMION_WOE_IMEM_BYTES; offset += sizeof(u32)) {
++		u32 expected = get_unaligned_be32(image + offset);
++		u32 observed = readl(owner->imem.quark_mem + offset);
++
++		if (offset % 32 == 28)
++			expected &= ~GENMASK(8, 0);
++		if (observed != expected) {
++			dev_err(owner->wlan, "WOE IMEM mismatch offset=%#x want=%#x got=%#x\n",
++				offset, expected, observed);
++			return -EIO;
++		}
++	}
++	dev_info(owner->wlan, "WOE IMEM 2268 rows verified\n");
++	return 0;
++}
++
++static int hsan_woe_setup(struct hsan_woe *owner, u8 *image)
++{
++	struct hsan_fermion_prepare_trace prepare;
++	struct hsan_fermion_symbol_map symbols;
++	struct hsan_fermion_thread_sample threads;
++	struct hsan_woe_free_sample cold;
++	const char *step = "Quark cold init";
++	unsigned int i;
++	int ret;
++
++	ret = hsan_fermion_prepare(&owner->imem, true, &prepare);
++	if (ret)
++		goto fail;
++	/* The bench polls Quark status and uses no interrupt consumer. */
++	writel(0, owner->imem.quark_regs + QUARK_IRQ_ENABLE);
++	writel(0, owner->imem.quark_regs + QUARK_IRQ_ENABLE_LO);
++	writel(0, owner->imem.quark_regs + QUARK_IRQ_ENABLE_HI);
++	step = "COP/MQOE reset";
++	ret = hsan_woe_ring_reset(&owner->rings, &owner->ddr);
++	if (ret)
++		goto fail;
++	step = "XOE pools";
++	ret = hsan_woe_pool_prepare(&owner->pool, &owner->sram, &owner->ddr,
++				    hsan_woe_quark_cold, owner, &symbols);
++	if (ret)
++		goto fail;
++	step = "MAC and MQOE ring alignment";
++	ret = hsan_woe_ring_publish(&owner->rings);
++	if (ret)
++		goto fail;
++	ret = hsan_woe_ring_sample_band1(&owner->rings, &cold);
++	if (ret)
++		goto fail;
++	dev_info(owner->wlan, "WOE Band 1 cold normal=%#x/%#x %08x:%08x small=%#x/%#x %08x:%08x\n",
++		 cold.producer[0], cold.consumer[0], cold.first_word[0][0], cold.first_word[0][1],
++		 cold.producer[1], cold.consumer[1], cold.first_word[1][0], cold.first_word[1][1]);
++	step = "Fermion image";
++	ret = hsan_woe_load_imem(owner, image, &symbols);
++	if (ret)
++		goto fail;
++	step = "Fermion entry publication";
++	ret = hsan_fermion_start(&owner->imem, hsan_woe_launch_ready, owner, &threads);
++	for (i = 0; i < HSAN_FERMION_THREADS; i++)
++		dev_info(owner->wlan, "WOE entry thread=%u launch=%04x status=%08x npc=%04x\n",
++			 i, threads.launch_npc[i], threads.status[i], threads.npc[i]);
++	dev_info(owner->wlan, "WOE published=%#x live=%#x\n", threads.published, threads.live);
++	if (ret)
++		goto fail;
++	return 0;
++
++fail:
++	dev_err(owner->wlan, "WOE %s failed: %d\n", step, ret);
++	return ret;
++}
++
++int hsan_woe_prepare(struct device *wlan, void __iomem *wlan_regs, u32 *wid800)
++{
++	const struct firmware *fw;
++	void *group;
++	u8 *image = NULL;
++	int ret;
++
++	mutex_lock(&woe_lock);
++	if (woe.wlan) {
++		ret = -EBUSY;
++		goto out;
++	}
++	ret = request_firmware_direct(&fw, HBMB_WOE_FIRMWARE, wlan);
++	if (ret)
++		goto out;
++	if (fw->size == HSAN_FERMION_WOE_IMEM_BYTES) {
++		image = kvmalloc(fw->size, GFP_KERNEL);
++		if (image)
++			memcpy(image, fw->data, fw->size);
++		ret = image ? hsan_fermion_verify_imem(image, fw->size) : -ENOMEM;
++	} else {
++		ret = -EINVAL;
++	}
++	release_firmware(fw);
++	if (ret)
++		goto out;
++	group = devres_open_group(wlan, NULL, GFP_KERNEL);
++	if (!group) {
++		ret = -ENOMEM;
++		goto out;
++	}
++	woe.wlan = wlan;
++	ret = hsan_woe_map(&woe, wlan_regs);
++	if (!ret)
++		ret = hsan_woe_watchdog_ready(&woe);
++	if (!ret)
++		ret = hsan_woe_request_mqoe_irq(&woe);
++	if (ret) {
++		devres_release_group(wlan, group);
++		woe.wlan = NULL;
++		goto out;
++	}
++
++	/* Published DMA storage and its mappings survive any later error. */
++	devres_remove_group(wlan, group);
++	__module_get(THIS_MODULE);
++	ret = hsan_pie_woe_prepare(hsan_woe_watchdog_ready, &woe);
++	if (!ret)
++		ret = hsan_woe_setup(&woe, image);
++	if (ret) {
++		woe.quarantined = true;
++		goto out;
++	}
++	woe.running = true;
++#if IS_BUILTIN(CONFIG_HSAN_TG1_WIFI) && IS_BUILTIN(CONFIG_NF_FLOW_TABLE)
++	INIT_LIST_HEAD(&woe.ft_flows);
++	ret = hsan_ft_init(&woe.ft, &hsan_woe_ft_backend, &woe);
++	if (ret) {
++		woe.quarantined = true;
++		goto out;
++	}
++	smp_store_release(&woe.ft_initialized, true);
++#endif
++	*wid800 = woe.pool.wid800_physical;
++	dev_info(wlan, "WOE owner DDR=%#x COP=%#x WID800=%#x\n",
++		 woe.ddr.physical, woe.sram.physical, *wid800);
++out:
++	kvfree(image);
++	mutex_unlock(&woe_lock);
++	return ret;
++}
++
++int hsan_woe_dump_cpu_queues(struct device *wlan)
++{
++	int ret = -ENODEV;
++
++	mutex_lock(&woe_lock);
++	if (woe.wlan == wlan && woe.running)
++		ret = hsan_pie_woe_dump_cpu_queues(hsan_woe_watchdog_ready, &woe);
++	mutex_unlock(&woe_lock);
++	return ret;
++}
++
++int hsan_woe_verify(struct device *wlan)
++{
++	struct hsan_fermion_imem_status sample;
++	struct hsan_woe_free_sample buffers;
++	unsigned int i;
++	int ret = -ENODEV;
++
++	mutex_lock(&woe_lock);
++	if (woe.wlan != wlan || !woe.running || woe.quarantined)
++		goto out;
++	ret = hsan_woe_ring_verify(&woe.rings);
++	if (ret)
++		goto out;
++	ret = hsan_fermion_imem_snapshot(&woe.imem, &sample);
++	if (ret)
++		goto out;
++	if (!sample.threads_sampled) {
++		ret = -EIO;
++		goto out;
++	}
++	for (i = 0; i < HSAN_FERMION_THREADS; i++)
++		dev_info(wlan, "WOE steady thread=%u status=%08x npc=%04x\n",
++			 i, sample.status[i], sample.pc[i]);
++	ret = hsan_woe_ring_sample_band1(&woe.rings, &buffers);
++	if (ret)
++		goto out;
++	dev_info(wlan, "WOE Band 1 normal=%#x/%#x %08x:%08x small=%#x/%#x %08x:%08x IRQ=%08x\n",
++		 buffers.producer[0], buffers.consumer[0], buffers.first_word[0][0], buffers.first_word[0][1],
++		 buffers.producer[1], buffers.consumer[1], buffers.first_word[1][0], buffers.first_word[1][1],
++		 readl(woe.imem.quark_regs + QUARK_IRQ_STATUS));
++	if ((sample.status[2] & QUARK_THREAD_WAIT_MASK) == QUARK_REFILL_WAIT &&
++	    buffers.producer[0] && buffers.producer[1] &&
++	    buffers.first_word[0][0] >= 0x90400000 && buffers.first_word[0][0] < 0x92400000 &&
++	    buffers.first_word[1][0] >= 0x90000000 && buffers.first_word[1][0] < 0x90400000)
++		woe.host_verified = true;
++out:
++	mutex_unlock(&woe_lock);
++	return ret;
++}
++
++static int hsan_woe_payload(void *context, u16 slot, const u32 words[8])
++{
++	struct hsan_woe *owner = context;
++
++	return hsan_woe_cop_write_payload(&owner->cop, slot, words);
++}
++
++int hsan_woe_probe_empty(struct device *wlan)
++{
++	struct hsan_woe_flush_trace trace[HSAN_WOE_FLUSH_COMMANDS];
++	const u32 unused_tid[HSAN_WOE_TIDS] = {};
++	int ret = -ENODEV;
++
++	mutex_lock(&woe_lock);
++	if (woe.wlan != wlan || !woe.host_verified || woe.quarantined)
++		goto out;
++	ret = hsan_woe_watchdog_ready(&woe);
++	if (ret)
++		goto out;
++	if (!woe.mailbox.scratch1) {
++		woe.cop = (struct hsan_woe_cop_mailbox) {
++			.regs = woe.rings.cop_regs, .pool = &woe.pool,
++			.request_lock = &woe_cop_lock, .watchdog_context = &woe,
++			.watchdog_ready = hsan_woe_watchdog_ready,
++		};
++		woe.mailbox.scratch1 = woe.imem.quark_regs + QUARK_SCRATCH1;
++		woe.mailbox.context = &woe;
++		woe.mailbox.watchdog_ready = hsan_woe_watchdog_ready;
++		woe.mailbox.write_payload = hsan_woe_payload;
++		mutex_init(&woe.mailbox.lock);
++	}
++	/* The bring-up AP admits no stations, and no TX producer is enabled. */
++	ret = hsan_woe_flush_user(&woe.mailbox, 0, 0, unused_tid, trace);
++	dev_info(wlan, "WOE empty 2/5 ret=%d cmd=%08x/%08x final=%08x/%08x consumed_ns=%llu/%llu\n",
++		 ret, trace[0].notification, trace[1].notification,
++		 trace[0].final_scratch, trace[1].final_scratch,
++		 trace[0].consumed_ns, trace[1].consumed_ns);
++	if (ret)
++		woe.quarantined = true;
++	else
++		woe.mailbox_verified = true;
++out:
++	mutex_unlock(&woe_lock);
++	return ret;
++}
++
++static void hsan_woe_receive(void *context, struct sk_buff *skb,
++			      const struct hsan_pie_woe_rx *meta)
++{
++	struct hsan_woe *owner = context;
++	struct hsan_woe_station *station = &owner->station;
++	enum hsan_woe_rx_protection protection = HSAN_WOE_RX_UNVERIFIED;
++	const struct ethhdr *eth;
++	const char *decision = "metadata";
++	u32 ptk_generation = 0;
++	bool ccmp_verified = false;
++	bool sample = ++owner->rx_samples <= 8;
++
++	if (meta->source_port != HSAN_WOE_BAND1_PORT ||
++	    !smp_load_acquire(&station->valid) || READ_ONCE(owner->quarantined))
++		goto drop;
++	if (!meta->inline_prefix && (meta->woe_user || meta->chip || meta->vport))
++		goto drop;
++	decision = "raw format";
++	if (meta->reason == HSAN_WOE_RX_REASON_RAW &&
++	    hsan_woe_decode_raw_rx(skb, station->main_peer, &ccmp_verified))
++		goto drop;
++	if (unlikely(skb->len < ETH_HLEN))
++		goto drop;
++	eth = (const struct ethhdr *)skb->data;
++	decision = "source or security";
++	if (!ether_addr_equal(eth->h_source, station->mac))
++		goto drop;
++	if (meta->reason == HSAN_WOE_RX_REASON_NAPT_MISS && eth->h_proto != htons(ETH_P_IP))
++		goto drop;
++	if (meta->reason == HSAN_WOE_RX_REASON_TCP_CTRL &&
++	    eth->h_proto != htons(ETH_P_IP) && eth->h_proto != htons(ETH_P_IPV6))
++		goto drop;
++	if (ccmp_verified)
++		protection = HSAN_WOE_RX_RAW_CCMP;
++	if (eth->h_proto != htons(ETH_P_PAE)) {
++		if (READ_ONCE(owner->rekey_generation))
++			goto drop;
++		if (hsan_woe_ethernet_reason(meta->reason) &&
++		    ntohs(eth->h_proto) >= ETH_P_802_3_MIN &&
++		    is_valid_ether_addr(eth->h_dest) &&
++		    smp_load_acquire(&station->tx_enabled)) {
++			/*
++			 * Fermion checks the controlled port and crypto status
++			 * on the Band 1 path before stripping the WLAN header.
++			 */
++			ptk_generation = READ_ONCE(station->ptk_generation);
++			if (ptk_generation)
++				protection = HSAN_WOE_RX_FERMION_ETH;
++		}
++		if (protection == HSAN_WOE_RX_UNVERIFIED)
++			goto drop;
++	}
++	if (protection == HSAN_WOE_RX_FERMION_ETH && owner->rx_ethernet_samples < 4) {
++		owner->rx_ethernet_samples++;
++		sample = true;
++	}
++	if (sample)
++		dev_info(owner->wlan,
++			 "WOE RX peer=%u EtherType=%#x reason=%u CCMP=%u protection=%u PTK=%u\n",
++			 station->main_peer, ntohs(eth->h_proto), meta->reason, ccmp_verified,
++			 protection, ptk_generation);
++	owner->receive(owner->rx_context, skb, station->main_peer, protection, ptk_generation);
++	return;
++
++drop:
++	if (sample)
++		dev_info(owner->wlan, "WOE RX drop %s reason=%u len=%u user=%u chip=%u vport=%u\n",
++			 decision, meta->reason, skb->len, meta->woe_user, meta->chip, meta->vport);
++	dev_kfree_skb_any(skb);
++}
++
++static int hsan_woe_pfe_vap_set(struct hsan_woe *owner, bool enabled)
++{
++	const u32 control = enabled ? 0x0010bc00 : 0;
++	void __iomem *vap = owner->pfe_vap;
++	int ret = hsan_woe_watchdog_ready(owner);
++
++	if (ret)
++		return ret;
++	/* PFE table 292, VAP 0, in original PUB write_tab128 order. */
++	writel(0, vap + 12);
++	writel(0, vap + 8);
++	writel(control, vap + 4);
++	writel(0, vap);
++	if (readl(vap) || readl(vap + 4) != control || readl(vap + 8) || readl(vap + 12))
++		return -EIO;
++	dev_info(owner->wlan, "WOE PFE VAP 0 readback %#x\n", control);
++	return 0;
++}
++
++int hsan_woe_ap_attach(struct device *wlan, struct net_device *netdev, hsan_woe_receive_t receive,
++		       int (*notify)(void *context, u16 main_peer, u8 tid),
++		       void (*tx_ba_request)(void *context, u16 main_peer, u32 ptk_generation, u8 tid),
++		       void __iomem *band1_request, void *context)
++{
++	int ret = -ENODEV;
++
++	if (!netdev || !receive || !notify || !tx_ba_request || !band1_request)
++		return -EINVAL;
++	mutex_lock(&woe_lock);
++	if (woe.wlan != wlan || !woe.host_verified || !woe.mailbox_verified || woe.quarantined)
++		goto out;
++	if (woe.ap_bound) {
++		ret = -EBUSY;
++		goto out;
++	}
++	ret = hsan_woe_pfe_vap_set(&woe, true);
++	if (ret)
++		goto out;
++	woe.receive = receive;
++	woe.schedule_notify = notify;
++	woe.tx_ba_request = tx_ba_request;
++	woe.schedule_request = band1_request;
++	woe.rx_context = context;
++	ret = hsan_pie_woe_bind_rx(hsan_woe_receive, &woe);
++	if (!ret) {
++		woe.ap_bound = true;
++#if IS_BUILTIN(CONFIG_HSAN_TG1_WIFI) && IS_BUILTIN(CONFIG_NF_FLOW_TABLE)
++		woe.ft_wlan = netdev;
++#endif
++	} else if (hsan_woe_pfe_vap_set(&woe, false))
++		woe.quarantined = true;
++out:
++	mutex_unlock(&woe_lock);
++	return ret;
++}
++
++void hsan_woe_ap_detach(struct device *wlan)
++{
++	mutex_lock(&woe_lock);
++	if (woe.wlan == wlan && woe.ap_bound) {
++#if IS_BUILTIN(CONFIG_HSAN_TG1_WIFI) && IS_BUILTIN(CONFIG_NF_FLOW_TABLE)
++		woe.ft_wlan = NULL;
++		woe.ft_wlan_closed = true;
++#endif
++		WRITE_ONCE(woe.station.tx_enabled, false);
++		hsan_woe_scheduler_stop(&woe);
++		smp_store_release(&woe.station.valid, false);
++		hsan_pie_woe_unbind_rx(&woe);
++		if (hsan_woe_pfe_vap_set(&woe, false))
++			woe.quarantined = true;
++		woe.ap_bound = false;
++		woe.schedule_notify = NULL;
++		woe.tx_ba_request = NULL;
++		woe.schedule_request = NULL;
++		/* Queued work checks scheduler_online under this lock before any I/O. */
++		cancel_work(&woe.schedule_work);
++		cancel_work(&woe.feedback_work);
++	}
++	mutex_unlock(&woe_lock);
++}
++
++int hsan_woe_sta_prepare(struct device *wlan, const u8 *mac, u16 main_peer, u16 link_peer)
++{
++	const u32 clear_pn[HSAN_WOE_TIDS] = {};
++	int ret = -ENODEV;
++
++	if (!is_valid_ether_addr(mac) || main_peer >= 128 || link_peer != main_peer + 160)
++		return -EINVAL;
++	mutex_lock(&woe_lock);
++	if (woe.wlan != wlan || !woe.ap_bound || woe.quarantined)
++		goto out;
++	if (woe.station_used) {
++		ret = -EBUSY;
++		goto out;
++	}
++	ret = hsan_woe_watchdog_ready(&woe);
++	if (ret)
++		goto out;
++	woe.station.main_peer = main_peer;
++	woe.station.link_peer = link_peer;
++	woe.station.ptk_generation = 0;
++	WRITE_ONCE(woe.rekey_generation, 0);
++	woe.rekey_verified = false;
++	woe.static_used = false;
++	ether_addr_copy(woe.station.mac, mac);
++	woe.station_used = true;
++	if (woe.reused_station) {
++		ret = hsan_woe_clear_words(WOE_REUSE_TX_SEQ_TABLE,
++					   main_peer * HSAN_WOE_TIDS * sizeof(u16), 4);
++		if (ret)
++			goto quarantine;
++	}
++	ret = hsan_woe_station_publish(&woe.cop, &woe.ddr, &woe.station);
++	if (ret)
++		goto quarantine;
++	if (woe.reused_station) {
++		ret = hsan_woe_msg_high(&woe, WOE_REUSE_CLEAR_RX_PN, clear_pn);
++		if (ret)
++			goto quarantine;
++		dev_info(wlan, "WOE fresh association peer %u reset TX sequence and RX PN after PTK %u\n",
++			 main_peer, woe.retired_generation);
++	}
++	smp_store_release(&woe.station.valid, true);
++	dev_info(wlan, "WOE user 0 bound to main peer %u link peer %u\n", main_peer, link_peer);
++	goto out;
++
++quarantine:
++	woe.quarantined = true;
++	dev_err(wlan, "WOE user table publication failed: %d\n", ret);
++out:
++	mutex_unlock(&woe_lock);
++	return ret;
++}
++
++int hsan_woe_sta_enable(struct device *wlan, u16 main_peer, u32 ptk_generation)
++{
++	int ret = -ENODEV;
++
++	mutex_lock(&woe_lock);
++	if (woe.wlan == wlan && woe.station.valid && !woe.quarantined &&
++	    woe.station.main_peer == main_peer && woe.reconnect.cookie &&
++	    ptk_generation == woe.reconnect.generation) {
++		ret = -EINPROGRESS;
++		goto unlock;
++	}
++	if (woe.wlan == wlan && woe.station.valid && !woe.quarantined &&
++	    woe.station.main_peer == main_peer && ptk_generation &&
++	    ptk_generation != woe.retired_generation && !woe.reconnect.cookie &&
++	    ptk_generation != woe.rekey_generation &&
++	    (!woe.station.ptk_generation || woe.station.ptk_generation == ptk_generation)) {
++		ret = hsan_woe_station_authorize(&woe.cop, main_peer, true);
++		if (!ret) {
++			woe.station.ptk_generation = ptk_generation;
++			WRITE_ONCE(woe.rekey_generation, 0);
++			woe.rekey_verified = false;
++			smp_store_release(&woe.station.tx_enabled, true);
++			if (!woe.scheduler_online) {
++				smp_store_release(&woe.scheduler_online, true);
++				enable_irq(woe.mqoe_irq);
++				schedule_work(&woe.feedback_work);
++				schedule_work(&woe.schedule_work);
++			}
++			dev_info(wlan, "WOE admitted main peer %u PTK generation %u\n", main_peer, ptk_generation);
++		}
++	}
++unlock:
++	mutex_unlock(&woe_lock);
++	return ret;
++}
++
++static int hsan_woe_msg_high(struct hsan_woe *owner, u32 command,
++			     const u32 payload[HSAN_WOE_TIDS])
++{
++	void __iomem *scratch = owner->imem.quark_regs + QUARK_SCRATCH0;
++	u32 value;
++	int ret;
++
++	ret = hsan_woe_watchdog_ready(owner);
++	if (ret)
++		return ret;
++	ret = readl_poll_timeout(scratch, value, !value, 100, 100000);
++	if (ret) {
++		dev_err(owner->wlan, "WOE high command %#x pre-idle scratch=%#x err=%d\n",
++			command, value, ret);
++		return ret;
++	}
++	ret = hsan_woe_cop_write_table(&owner->cop, 1536, 0, payload, HSAN_WOE_TIDS);
++	if (ret) {
++		dev_err(owner->wlan, "WOE high command %#x COP write scratch=%#x err=%d\n",
++			command, readl(scratch), ret);
++		return ret;
++	}
++	writel(BIT(31) | command << 8, scratch);
++	ret = readl_poll_timeout(scratch, value, !value, 100, 100000);
++	if (ret)
++		dev_err(owner->wlan, "WOE high command %#x post-submit scratch=%#x err=%d\n",
++			command, value, ret);
++	return ret;
++}
++
++static void hsan_woe_scheduler_stop(struct hsan_woe *owner)
++{
++	lockdep_assert_held(&woe_lock);
++	if (!owner->scheduler_online)
++		return;
++	smp_store_release(&owner->scheduler_online, false);
++	disable_irq_nosync(owner->mqoe_irq);
++	owner->schedule_batches = 0;
++	owner->schedule_rearm_pending = false;
++	if (!hsan_woe_watchdog_ready(owner))
++		writel(WOE_MQOE_TIMEOUT_BIT, owner->rings.mqoe_regs + WOE_MQOE_TIMEOUT_MASK);
++	dev_info(owner->wlan, "WOE scheduler stopped irq=%u n2h=%u tx_ba=%u wakes=%u rearms=%u idle_acks=%u ignored=%u\n",
++		 owner->schedule_irqs, owner->schedule_messages, owner->schedule_tx_ba,
++		 owner->schedule_wakes, owner->schedule_rearms, owner->schedule_idle_acks,
++		 owner->schedule_ignored);
++}
++
++static void hsan_woe_scheduler_fault(struct hsan_woe *owner, const char *step, int error)
++{
++	int ret;
++
++	lockdep_assert_held(&woe_lock);
++	WRITE_ONCE(owner->station.tx_enabled, false);
++	owner->quarantined = true;
++	hsan_woe_scheduler_stop(owner);
++	dev_err(owner->wlan, "WOE scheduler %s err=%d, admission blocked\n", step, error);
++	if (owner->static_cookie && !hsan_woe_watchdog_ready(owner)) {
++		ret = hsan_pie_woe_static_tcp_remove(owner->static_cookie,
++						     hsan_woe_watchdog_ready, owner);
++		if (ret)
++			dev_err(owner->wlan, "WOE scheduler static cookie=%llu removal err=%d\n",
++				owner->static_cookie, ret);
++	}
++#if IS_BUILTIN(CONFIG_HSAN_TG1_WIFI) && IS_BUILTIN(CONFIG_NF_FLOW_TABLE)
++	if (!list_empty(&owner->ft_flows) && !hsan_woe_watchdog_ready(owner)) {
++		struct hsan_ft_hw_flow *hw;
++
++		list_for_each_entry(hw, &owner->ft_flows, list) {
++			if (hw->withdrawn)
++				continue;
++			ret = hsan_pie_woe_flow_remove(hw->cookie, hsan_woe_watchdog_ready, owner);
++			if (ret)
++				dev_err(owner->wlan, "WOE scheduler flowtable cookie=%llu removal err=%d\n",
++					hw->cookie, ret);
++			else
++				hw->withdrawn = true;
++		}
++	}
++#endif
++}
++
++static int hsan_woe_scheduler_rearm(struct hsan_woe *owner, const char *source)
++{
++	const u32 payload[HSAN_WOE_TIDS] = {};
++	int ret;
++
++	owner->schedule_rearm_pending = false;
++	ret = hsan_woe_msg_high(owner, WOE_SCHED_REARM_BAND1, payload);
++	if (!ret) {
++		owner->schedule_rearms++;
++		if (owner->schedule_rearms <= 4)
++			dev_info(owner->wlan, "WOE scheduler rearmed Band 1 after %s\n", source);
++	}
++	return ret;
++}
++
++static int hsan_woe_schedule_message(struct hsan_woe *owner, const u8 *message)
++{
++	const struct hsan_woe_table *txq = hsan_woe_pool_table(&owner->pool, WOE_SCHED_TXQ_TABLE);
++	u16 peer = owner->station.main_peer;
++	u16 tag = get_unaligned_le16(message + 10);
++	u16 hint = FIELD_GET(GENMASK(11, 3), tag);
++	u8 selector = message[11] >> 4;
++	u8 type = message[8], active, tid = tag & 7;
++	int ret;
++
++	owner->schedule_messages++;
++	if (owner->schedule_messages <= 8)
++		dev_info(owner->wlan, "WOE N2H channel=%u type=%#x selector=%u peer=%u tid=%u\n",
++			 message[15] & 7, type, selector, hint, tid);
++	if (message[15] & 7) {
++		owner->schedule_ignored++;
++		return 0;
++	}
++	if (type == WOE_SCHED_N2H_TX_BA) {
++		/* TX BA carries a chip and WLAN peer; have-data carries a band. */
++		if (selector || tid || (hint != peer && hint != owner->station.link_peer)) {
++			owner->schedule_ignored++;
++			return 0;
++		}
++		owner->schedule_tx_ba++;
++		owner->tx_ba_request(owner->rx_context, peer, owner->station.ptk_generation, tid);
++		return 0;
++	}
++	if (type != WOE_SCHED_N2H_HAVE_DATA || selector != WOE_SCHED_BAND1) {
++		owner->schedule_ignored++;
++		return 0;
++	}
++	if (!txq || txq->physical + WOE_SCHED_TXQ_ACTIVE != owner->pool.wid800_physical ||
++	    2 * WOE_SCHED_TXQ_ACTIVE + peer >= txq->depth * txq->stride)
++		return -EIO;
++	active = readb(txq->base + 2 * WOE_SCHED_TXQ_ACTIVE + peer);
++	if (!active)
++		return hsan_woe_scheduler_rearm(owner, "have-data without an active peer");
++	tid = fls(active) - 1;
++	ret = owner->schedule_notify(owner->rx_context, peer, tid);
++	if (ret == -ENETDOWN || ret == -ENODEV) {
++		owner->schedule_ignored++;
++		return 0;
++	}
++	if (!ret) {
++		owner->schedule_rearm_pending = true;
++		owner->schedule_wakes++;
++		if (owner->schedule_wakes <= 4)
++			dev_info(owner->wlan, "WOE N2H schedule peer=%u TID=%u active=%#x PTK=%u\n",
++				 peer, tid, active, owner->station.ptk_generation);
++	}
++	return ret;
++}
++
++static irqreturn_t hsan_woe_schedule_irq(int irq, void *context)
++{
++	struct hsan_woe *owner = context;
++	void __iomem *mqoe = owner->rings.mqoe_regs;
++	int ret;
++
++	mutex_lock(&woe_lock);
++	if (!owner->scheduler_online)
++		goto unlock;
++	if (owner->quarantined) {
++		hsan_woe_scheduler_stop(owner);
++		goto unlock;
++	}
++	ret = hsan_woe_watchdog_ready(owner);
++	if (ret) {
++		hsan_woe_scheduler_fault(owner, "IRQ watchdog gate", ret);
++		goto unlock;
++	}
++	writel(WOE_MQOE_TIMEOUT_BIT, mqoe + WOE_MQOE_TIMEOUT_MASK);
++	writel(WOE_MQOE_TIMEOUT_BIT, mqoe + WOE_MQOE_TIMEOUT_STATUS);
++	owner->schedule_irqs++;
++	owner->schedule_batches = 0;
++	schedule_work(&owner->schedule_work);
++unlock:
++	mutex_unlock(&woe_lock);
++	return IRQ_HANDLED;
++}
++
++static int hsan_woe_service_n2h(struct hsan_woe *owner)
++{
++	u8 message[HSAN_WOE_N2H_BYTES];
++	unsigned int i;
++	int ret;
++
++	lockdep_assert_held(&woe_lock);
++	for (i = 0; i < WOE_SCHED_BATCH; i++) {
++		ret = hsan_woe_cop_pop_n2h(&owner->cop, message);
++		if (ret == -ENODATA)
++			return 0;
++		if (ret)
++			return ret;
++		ret = hsan_woe_schedule_message(owner, message);
++		if (ret)
++			return ret;
++	}
++	return 1;
++}
++
++static void hsan_woe_schedule_work(struct work_struct *work)
++{
++	struct hsan_woe *owner = container_of(work, struct hsan_woe, schedule_work);
++	int ret;
++
++	mutex_lock(&woe_lock);
++	if (!owner->scheduler_online)
++		goto unlock;
++	if (owner->quarantined) {
++		hsan_woe_scheduler_stop(owner);
++		goto unlock;
++	}
++	ret = hsan_woe_service_n2h(owner);
++	if (ret < 0) {
++		hsan_woe_scheduler_fault(owner, "N2H service", ret);
++		goto unlock;
++	}
++	if (!ret) {
++		ret = hsan_woe_watchdog_ready(owner);
++		if (ret)
++			hsan_woe_scheduler_fault(owner, "IRQ unmask watchdog gate", ret);
++		else
++			writel(0, owner->rings.mqoe_regs + WOE_MQOE_TIMEOUT_MASK);
++		owner->schedule_batches = 0;
++		goto unlock;
++	}
++	if (++owner->schedule_batches < WOE_SCHED_MAX_BATCHES)
++		schedule_work(&owner->schedule_work);
++	else
++		hsan_woe_scheduler_fault(owner, "N2H batch limit", -EOVERFLOW);
++unlock:
++	mutex_unlock(&woe_lock);
++}
++
++static int hsan_woe_service_feedback(struct hsan_woe *owner)
++{
++	const u32 allowed = WOE_SCHED_FEEDBACK_VALID | WOE_SCHED_FEEDBACK_STATE |
++			    WOE_SCHED_FEEDBACK_BAND | WOE_SCHED_FEEDBACK_VAP;
++	u32 request, vap;
++	int ret;
++
++	lockdep_assert_held(&woe_lock);
++	ret = hsan_woe_watchdog_ready(owner);
++	if (ret)
++		return ret;
++	request = readl(owner->schedule_request);
++	if (!request)
++		return 0;
++	vap = FIELD_GET(WOE_SCHED_FEEDBACK_VAP, request);
++	if ((request & ~allowed) || !(request & WOE_SCHED_FEEDBACK_VALID) ||
++	    FIELD_GET(WOE_SCHED_FEEDBACK_BAND, request) != WOE_SCHED_BAND1 ||
++	    FIELD_GET(WOE_SCHED_FEEDBACK_STATE, request) > 2 ||
++	    (vap && vap != WOE_SCHED_AP_VAP)) {
++		owner->schedule_ignored++;
++		dev_warn_ratelimited(owner->wlan, "WOE ignored scheduler feedback %#x\n", request);
++		return 0;
++	}
++	/* Firmware also reports VAP 0 for an idle Band 1 scheduler. */
++	writel(0, owner->schedule_request);
++	if (!owner->schedule_rearm_pending) {
++		owner->schedule_idle_acks++;
++		if (owner->schedule_idle_acks <= 4)
++			dev_info(owner->wlan, "WOE WCPU feedback %#x acknowledged without pending have-data\n",
++				 request);
++		return 0;
++	}
++	ret = hsan_woe_scheduler_rearm(owner, "WCPU feedback");
++	if (!ret && owner->schedule_rearms <= 4)
++		dev_info(owner->wlan, "WOE WCPU feedback %#x rearmed Band 1\n", request);
++	return ret;
++}
++
++static void hsan_woe_feedback_work(struct work_struct *work)
++{
++	struct hsan_woe *owner = container_of(work, struct hsan_woe, feedback_work);
++	int ret;
++
++	mutex_lock(&woe_lock);
++	if (owner->scheduler_online && !owner->quarantined) {
++		ret = hsan_woe_service_feedback(owner);
++		if (ret)
++			hsan_woe_scheduler_fault(owner, "feedback service", ret);
++	}
++	mutex_unlock(&woe_lock);
++}
++
++void hsan_woe_sched_feedback_irq(struct device *wlan)
++{
++	/* The mailbox RX thread must remain available for WCPU completion replies. */
++	if (smp_load_acquire(&woe.scheduler_online) && READ_ONCE(woe.wlan) == wlan)
++		schedule_work(&woe.feedback_work);
++}
++
++int hsan_woe_rx_ba(struct device *wlan, u16 main_peer, u8 tid, u16 ssn, u16 window)
++{
++	u32 payload[HSAN_WOE_TIDS] = {};
++	u32 command;
++	int ret = -ENODEV;
++
++	if (tid >= HSAN_WOE_TIDS || window > 256 || ssn >= 4096)
++		return -EINVAL;
++	mutex_lock(&woe_lock);
++	if (woe.wlan != wlan || !woe.station.valid || woe.quarantined ||
++	    woe.station.main_peer != main_peer)
++		goto out;
++	if (window) {
++		command = 0x10000;
++		/* The stock XOE transport reverses the host mailbox words. */
++		payload[0] = ssn;
++		payload[1] = (u32)window << 16 | (u32)tid << 4;
++	} else {
++		command = 0x11000 | (u32)tid << 9;
++	}
++	ret = hsan_woe_msg_high(&woe, command, payload);
++	if (ret)
++		woe.quarantined = true;
++out:
++	mutex_unlock(&woe_lock);
++	return ret;
++}
++
++static void hsan_woe_log_queues(struct hsan_woe *owner, const char *phase,
++				const struct hsan_woe_retire_sample *sample)
++{
++	struct device *wlan = owner->wlan;
++	unsigned int tid;
++
++	dev_info(wlan,
++		 "WOE retirement %s time=%llu STA=%pM peer=%u link=%u PTK=%u MAC BA=%#llx MQOE BA=%#llx depth=%u prod=%#x cons=%#x slot=%u %16phN\n",
++		 phase, sample->sampled_ns, owner->station.mac, owner->station.main_peer,
++		 owner->station.link_peer, owner->station.ptk_generation, sample->ba_mac,
++		 sample->ba_mqoe, sample->ba_depth, sample->ba_producer, sample->ba_consumer,
++		 sample->ba_slot, sample->ba_row);
++	dev_info(wlan,
++		 "WOE retirement %s MQOE BA=%08x/%08x/%08x/%08x RX=%08x/%08x/%08x MAC RX=%08x/%08x PPDU=%08x/%08x MSDU=%#x\n",
++		 phase, sample->mqoe_ba[0], sample->mqoe_ba[1], sample->mqoe_ba[2],
++		 sample->mqoe_ba[3], sample->mqoe_rx[0], sample->mqoe_rx[1], sample->mqoe_rx[2],
++		 sample->rpu_rx[0], sample->rpu_rx[1], sample->ppdu[0], sample->ppdu[1], sample->msdu_mac);
++	for (tid = 0; tid < ARRAY_SIZE(sample->tid); tid++)
++		dev_info(wlan,
++			 "WOE retirement %s TID %u release=%08x/%08x/%08x/%08x MSDU=%08x/%08x\n",
++			 phase, tid, sample->tid[tid].release[0], sample->tid[tid].release[1],
++			 sample->tid[tid].release[2], sample->tid[tid].release[3],
++			 sample->tid[tid].msdu_tx, sample->tid[tid].msdu_link1);
++}
++
++static int hsan_woe_observe_queues(struct hsan_woe *owner, const char *phase, u16 slot,
++				   struct hsan_woe_retire_sample *sample)
++{
++	int ret;
++
++	ret = hsan_woe_ring_sample_retirement(&owner->rings, owner->station.main_peer, 0,
++					     slot, sample);
++	if (ret)
++		dev_info(owner->wlan, "WOE retirement %s queue sampling returned %d\n", phase, ret);
++	else
++		hsan_woe_log_queues(owner, phase, sample);
++	return ret;
++}
++
++int hsan_woe_pending_band1_tx(struct device *wlan, u16 *peer, u8 *tid)
++{
++	struct hsan_woe_retire_sample sample;
++	int index, ret = -ENODEV;
++
++	mutex_lock(&woe_lock);
++	if (woe.wlan != wlan || !woe.station.valid || !woe.station.tx_enabled ||
++	    woe.quarantined)
++		goto out;
++	ret = hsan_woe_ring_sample_retirement(&woe.rings, woe.station.main_peer, 0,
++					     HSAN_WOE_BA_NEXT_SLOT, &sample);
++	if (ret)
++		goto out;
++	ret = -ENODATA;
++	for (index = ARRAY_SIZE(sample.tid) - 1; index >= 0; index--) {
++		if ((u16)sample.tid[index].msdu_tx == (u16)sample.tid[index].msdu_link1)
++			continue;
++		*peer = woe.station.main_peer;
++		*tid = index;
++		ret = 0;
++		break;
++	}
++out:
++	mutex_unlock(&woe_lock);
++	return ret;
++}
++
++int hsan_woe_observe_retirement(struct device *wlan)
++{
++	struct hsan_woe_retire_sample before, after;
++	u8 cookie;
++	int ret = -ENODEV;
++
++	mutex_lock(&woe_lock);
++	if (woe.wlan != wlan || !woe.station.valid || woe.quarantined)
++		goto unlock;
++	ret = hsan_woe_observe_queues(&woe, "before-0x13de", HSAN_WOE_BA_NEXT_SLOT, &before);
++	if (ret)
++		goto unlock;
++	ret = hsan_woe_wcpu_query_empty(wlan, woe.station.mac, &cookie);
++	if (ret && ret != -EAGAIN)
++		goto unlock;
++	dev_info(wlan, "WOE retirement WCPU 0x13de cookie=%u result=%d observation follows\n",
++		 cookie, ret);
++	if (hsan_woe_observe_queues(&woe, "after-0x13de", before.ba_slot, &after) && !ret)
++		ret = -EAGAIN;
++unlock:
++	mutex_unlock(&woe_lock);
++	return ret;
++}
++
++static int hsan_woe_sta_block_locked(struct device *wlan, u16 main_peer,
++				    u8 *retired_cookie)
++{
++	struct hsan_woe_flush_trace trace[HSAN_WOE_FLUSH_COMMANDS];
++	struct hsan_woe_retire_sample before, after;
++	u64 static_cookie = woe.static_cookie;
++	unsigned int attempt;
++	u32 producer;
++	u16 slot = HSAN_WOE_BA_NEXT_SLOT;
++	u8 cookie;
++	int ret = 0;
++
++	lockdep_assert_held(&woe_lock);
++	if (woe.wlan != wlan || !woe.station.valid || woe.station.main_peer != main_peer)
++		return 0;
++#if IS_BUILTIN(CONFIG_HSAN_TG1_WIFI) && IS_BUILTIN(CONFIG_NF_FLOW_TABLE)
++	if (!list_empty(&woe.ft_flows))
++		return -EBUSY;
++	if (woe.ft_tx_pending) {
++		ret = hsan_woe_watchdog_ready(&woe);
++		if (ret)
++			goto quarantine;
++		ret = hsan_woe_ft_wait_quiet(&woe, &after, "station flowtable drain deadline");
++		/*
++		 * A departed peer cannot ACK the remaining frames. The station
++		 * flush below cancels those frames after all NAPT slots are gone.
++		 */
++		if (ret && ret != -EBUSY)
++			goto quarantine;
++		ret = 0;
++		woe.ft_tx_pending = false;
++	}
++#endif
++	woe.canary.cookie = 0;
++	WRITE_ONCE(woe.station.tx_enabled, false);
++	hsan_woe_scheduler_stop(&woe);
++	if (!hsan_woe_observe_queues(&woe, "pre-flush", slot, &before))
++		slot = before.ba_slot;
++	if (static_cookie) {
++		ret = hsan_pie_woe_static_tcp_remove(static_cookie, hsan_woe_watchdog_ready, &woe);
++		if (ret)
++			goto quarantine;
++	}
++	ret = hsan_woe_station_authorize(&woe.cop, main_peer, false);
++	if (ret)
++		goto quarantine;
++	ret = hsan_woe_flush_user(&woe.mailbox, 0, 0, woe.station.msdu_addr, trace);
++	if (ret)
++		goto quarantine;
++	for (attempt = 0; attempt < 5; attempt++) {
++		ret = hsan_woe_wcpu_query_empty(wlan, woe.station.mac, &cookie);
++		if (ret != -EAGAIN)
++			break;
++		usleep_range(10000, 20000);
++	}
++	if (ret)
++		goto quarantine;
++	ret = hsan_woe_watchdog_ready(&woe);
++	if (ret)
++		goto quarantine;
++	ret = readl_poll_timeout(woe.rings.wlan_regs + WOE_MAC_BA_PRODUCER, producer,
++		producer == readl(woe.rings.wlan_regs + WOE_MAC_BA_CONSUMER), 100, 100000);
++	if (!ret) {
++		dev_info(wlan,
++			 "WOE retirement peer %u Quark 2 cmd=%08x final=%08x consumed=%llu Quark 5 cmd=%08x final=%08x consumed=%llu WCPU 0x13de cookie=%u\n",
++			 main_peer, trace[0].notification, trace[0].final_scratch, trace[0].consumed_ns,
++			 trace[1].notification, trace[1].final_scratch, trace[1].consumed_ns, cookie);
++		hsan_woe_observe_queues(&woe, "post-flush", slot, &after);
++		if (static_cookie) {
++			dev_info(wlan,
++				 "WOE static cookie=%llu peer=%u PTK=%u retired with WCPU cookie=%u\n",
++				 static_cookie, main_peer, woe.static_ptk_generation, cookie);
++			woe.static_cookie = 0;
++			woe.static_ptk_generation = 0;
++			if (retired_cookie)
++				*retired_cookie = cookie;
++		}
++	}
++quarantine:
++	if (ret)
++		woe.quarantined = true;
++	return ret;
++}
++
++int hsan_woe_sta_block(struct device *wlan, u16 main_peer)
++{
++	int ret;
++
++	mutex_lock(&woe_lock);
++	ret = hsan_woe_sta_block_locked(wlan, main_peer, NULL);
++	mutex_unlock(&woe_lock);
++	return ret;
++}
++
++int hsan_woe_static_add(struct device *wlan, u64 cookie, u16 sta_port,
++			const u8 *ap, const u8 *lan_host, const u8 *lan_router)
++{
++	struct hsan_woe_static_tcp flow = { .cookie = cookie, .sta_port = sta_port };
++	int cleanup, ret = -ENODEV;
++
++	if (!cookie || !ap || !lan_host || !lan_router || !is_valid_ether_addr(ap) ||
++	    !is_valid_ether_addr(lan_host) || !is_valid_ether_addr(lan_router))
++		return -EINVAL;
++	mutex_lock(&woe_lock);
++	if (woe.wlan != wlan || !woe.running || !woe.host_verified || !woe.mailbox_verified ||
++	    !woe.ap_bound || !woe.station.valid || !woe.station.tx_enabled ||
++	    !woe.station.ptk_generation || woe.quarantined)
++		goto unlock;
++	if (woe.static_cookie) {
++		ret = -EBUSY;
++		goto unlock;
++	}
++#if IS_BUILTIN(CONFIG_HSAN_TG1_WIFI) && IS_BUILTIN(CONFIG_NF_FLOW_TABLE)
++	if (!list_empty(&woe.ft_flows)) {
++		ret = -EBUSY;
++		goto unlock;
++	}
++#endif
++	ret = hsan_woe_watchdog_ready(&woe);
++	if (ret)
++		goto unlock;
++	ether_addr_copy(flow.sta, woe.station.mac);
++	ether_addr_copy(flow.ap, ap);
++	ether_addr_copy(flow.lan_host, lan_host);
++	ether_addr_copy(flow.lan_router, lan_router);
++	woe.static_cookie = cookie;
++	woe.static_ptk_generation = woe.station.ptk_generation;
++	ret = hsan_pie_woe_static_tcp_add(&flow, hsan_woe_watchdog_ready, &woe);
++	if (ret) {
++		cleanup = hsan_pie_woe_static_tcp_remove(cookie, hsan_woe_watchdog_ready, &woe);
++		if (cleanup && cleanup != -ENOENT && cleanup != -ENODEV) {
++			WRITE_ONCE(woe.station.tx_enabled, false);
++			woe.quarantined = true;
++			hsan_woe_scheduler_stop(&woe);
++			dev_err(wlan, "WOE static cookie=%llu add err=%d cleanup err=%d\n",
++				cookie, ret, cleanup);
++			goto unlock;
++		}
++		woe.static_cookie = 0;
++		woe.static_ptk_generation = 0;
++		goto unlock;
++	}
++	dev_info(wlan, "WOE static cookie=%llu STA=%pM peer=%u link=%u PTK=%u port=%u\n",
++		 cookie, flow.sta, woe.station.main_peer, woe.station.link_peer,
++		 woe.static_ptk_generation, sta_port);
++	woe.static_used = true;
++unlock:
++	mutex_unlock(&woe_lock);
++	return ret;
++}
++
++int hsan_woe_static_remove(struct device *wlan, u64 cookie)
++{
++	int ret = -ENOENT;
++
++	if (!cookie)
++		return -EINVAL;
++	mutex_lock(&woe_lock);
++	if (woe.wlan == wlan && woe.station.valid && woe.static_cookie == cookie &&
++	    woe.static_ptk_generation == woe.station.ptk_generation)
++		ret = hsan_woe_sta_block_locked(wlan, woe.station.main_peer, NULL);
++	mutex_unlock(&woe_lock);
++	return ret;
++}
++
++static u16 hsan_woe_canary_next(u16 cursor, u16 depth)
++{
++	if ((cursor & (depth - 1)) == depth - 1)
++		return (cursor ^ WOE_CANARY_PHASE) & WOE_CANARY_PHASE;
++	return cursor + 1;
++}
++
++static bool hsan_woe_canary_queues_empty(const struct hsan_woe_retire_sample *sample)
++{
++	u32 ba = sample->ba_producer, rx = sample->rpu_rx[0];
++	unsigned int tid;
++
++	/* MQOE read indices omit the phase. Its query writer and MAC include it. */
++	if (sample->ba_consumer != ba || sample->mqoe_ba[3] >> 16 != ba ||
++	    (u16)sample->mqoe_ba[1] != (ba & ~WOE_CANARY_PHASE) ||
++	    (u16)sample->mqoe_ba[2] != (ba & ~WOE_CANARY_PHASE) ||
++	    sample->rpu_rx[1] != rx || sample->mqoe_rx[0] >> 16 != rx ||
++	    (u16)sample->mqoe_rx[1] != (rx & ~WOE_CANARY_PHASE) ||
++	    (u16)sample->mqoe_rx[2] != (rx & ~WOE_CANARY_PHASE) ||
++	    sample->ppdu[0] || sample->ppdu[1])
++		return false;
++	for (tid = 0; tid < ARRAY_SIZE(sample->tid); tid++) {
++		const struct hsan_woe_retire_tid *row = &sample->tid[tid];
++		u16 producer = row->msdu_tx;
++
++		/* XOE 776 stores the COP release word first in the SRAM alias. */
++		if ((u16)row->msdu_link1 != producer ||
++		    (u16)swab32(row->release[0]) != producer ||
++		    (u16)swab32(row->release[1]) != producer)
++			return false;
++	}
++	return true;
++}
++
++static bool hsan_woe_canary_same_tx(const struct hsan_woe_retire_sample *a,
++				   const struct hsan_woe_retire_sample *b)
++{
++	return a->ba_mac == b->ba_mac && a->ba_mqoe == b->ba_mqoe &&
++	       a->msdu_mac == b->msdu_mac && a->ba_depth == b->ba_depth &&
++	       a->ba_producer == b->ba_producer && a->ba_consumer == b->ba_consumer &&
++	       !memcmp(a->mqoe_ba, b->mqoe_ba, sizeof(a->mqoe_ba)) &&
++	       !memcmp(a->ppdu, b->ppdu, sizeof(a->ppdu)) &&
++	       !memcmp(a->tid, b->tid, sizeof(a->tid));
++}
++
++static bool hsan_woe_canary_same_queues(const struct hsan_woe_retire_sample *a,
++				       const struct hsan_woe_retire_sample *b)
++{
++	return hsan_woe_canary_same_tx(a, b) &&
++	       !memcmp(a->mqoe_rx, b->mqoe_rx, sizeof(a->mqoe_rx)) &&
++	       !memcmp(a->rpu_rx, b->rpu_rx, sizeof(a->rpu_rx));
++}
++
++int hsan_woe_sta_rekey_ready(struct device *wlan, u16 main_peer)
++{
++	struct hsan_woe_retire_sample before, after;
++	int ret = -ENODEV;
++
++	mutex_lock(&woe_lock);
++	if (woe.wlan != wlan || !woe.station.valid || !woe.station.ptk_generation ||
++	    woe.station.main_peer != main_peer || woe.quarantined)
++		goto unlock;
++	ret = -EBUSY;
++	if (woe.station.tx_enabled || woe.scheduler_online || woe.static_cookie ||
++	    woe.reconnect.cookie)
++		goto unlock;
++#if IS_BUILTIN(CONFIG_HSAN_TG1_WIFI) && IS_BUILTIN(CONFIG_NF_FLOW_TABLE)
++	if (!woe.ft_wlan_closed || !list_empty(&woe.ft_flows))
++		goto unlock;
++#endif
++	WRITE_ONCE(woe.rekey_generation, woe.station.ptk_generation);
++	woe.rekey_verified = false;
++	synchronize_rcu();
++	ret = hsan_woe_ring_sample_retirement(&woe.rings, main_peer, 0,
++					     HSAN_WOE_BA_NEXT_SLOT, &before);
++	if (ret)
++		goto unlock;
++	ret = hsan_pie_woe_rx_drained(hsan_woe_watchdog_ready, &woe);
++	if (ret)
++		goto unlock;
++	ret = hsan_woe_ring_sample_retirement(&woe.rings, main_peer, 0, before.ba_slot, &after);
++	if (!ret && (!hsan_woe_canary_queues_empty(&after) ||
++		     !hsan_woe_canary_same_queues(&before, &after)))
++		ret = -EBUSY;
++	if (!ret)
++		woe.rekey_verified = true;
++unlock:
++	mutex_unlock(&woe_lock);
++	return ret;
++}
++
++/* The caller has installed a distinct pairwise key on the closed station. */
++int hsan_woe_sta_rekey(struct device *wlan, u16 main_peer, u32 generation)
++{
++	const u32 clear_rx[HSAN_WOE_TIDS] = {};
++	const u32 start_tx[] = { 0, 1 };
++	const struct hsan_woe_table *table;
++	unsigned int offset = main_peer * sizeof(start_tx);
++	int ret = -ESTALE;
++
++	mutex_lock(&woe_lock);
++	if (woe.wlan != wlan || !woe.station.valid || woe.station.main_peer != main_peer ||
++	    woe.quarantined || woe.station.tx_enabled || !woe.rekey_generation ||
++	    !woe.rekey_verified ||
++	    woe.rekey_generation != woe.station.ptk_generation || !generation ||
++	    generation == woe.rekey_generation || generation == woe.retired_generation)
++		goto unlock;
++	table = hsan_woe_pool_table(&woe.pool, WOE_REUSE_TX_PN_TABLE);
++	if (!table || table->stride != sizeof(start_tx) || main_peer >= table->depth)
++		goto quarantine;
++	ret = hsan_woe_cop_write_table(&woe.cop, WOE_REUSE_TX_PN_TABLE, offset, start_tx,
++				       ARRAY_SIZE(start_tx));
++	if (ret)
++		goto quarantine;
++	if (ioread32be(table->base + offset) || ioread32be(table->base + offset + 4) != 1) {
++		ret = -EIO;
++		goto quarantine;
++	}
++	ret = hsan_woe_msg_high(&woe, WOE_REUSE_CLEAR_RX_PN, clear_rx);
++	if (ret)
++		goto quarantine;
++	woe.station.ptk_generation = generation;
++	woe.rekey_verified = false;
++	dev_info(wlan, "WOE peer %u PTK %u to %u TX/RX PN reset\n",
++		 main_peer, woe.rekey_generation, generation);
++	goto unlock;
++
++quarantine:
++	woe.quarantined = true;
++unlock:
++	mutex_unlock(&woe_lock);
++	return ret;
++}
++
++#if IS_BUILTIN(CONFIG_HSAN_TG1_WIFI) && IS_BUILTIN(CONFIG_NF_FLOW_TABLE)
++static bool hsan_woe_ft_ready(void *context)
++{
++	struct hsan_woe *owner = context;
++	bool ready;
++
++	mutex_lock(&woe_lock);
++	ready = owner->running && owner->host_verified && owner->mailbox_verified &&
++		owner->ap_bound && !owner->quarantined && !owner->static_cookie &&
++		(!list_empty(&owner->ft_flows) || !hsan_pie_woe_tcp_ready());
++	mutex_unlock(&woe_lock);
++	return ready;
++}
++
++static bool hsan_woe_ft_supports(void *context, const struct net_device *dev)
++{
++	struct hsan_woe *owner = context;
++	bool supported;
++
++	mutex_lock(&woe_lock);
++	supported = dev && (dev == owner->ft_wlan || hsan_pie_woe_endpoint(dev));
++	mutex_unlock(&woe_lock);
++	return supported;
++}
++
++static bool hsan_woe_ft_pair_ports(const struct hsan_woe *owner,
++				   const struct net_device *ingress,
++				   const struct net_device *egress)
++{
++	if (ingress == owner->ft_wlan)
++		return hsan_pie_woe_endpoint(egress);
++	return egress == owner->ft_wlan && hsan_pie_woe_endpoint(ingress);
++}
++
++static bool hsan_woe_ft_admission(const struct hsan_woe *owner)
++{
++	return owner->ap_bound && owner->scheduler_online && owner->station.valid &&
++	       owner->station.tx_enabled && owner->station.ptk_generation &&
++	       !owner->quarantined && !owner->ft_wlan_closed && !owner->ft_lan_closed &&
++	       !owner->static_cookie && !owner->static_used && !owner->reconnect.cookie;
++}
++
++static bool hsan_woe_ft_admit(void *context, const struct net_device *ingress,
++			      const struct net_device *egress)
++{
++	struct hsan_woe *owner = context;
++	bool admitted;
++
++	mutex_lock(&woe_lock);
++	admitted = hsan_woe_ft_admission(owner) && hsan_woe_ft_pair_ports(owner, ingress, egress);
++	mutex_unlock(&woe_lock);
++	return admitted;
++}
++
++static void hsan_woe_ft_direction(struct hsan_woe_ipv4_direction *direction,
++				 const struct hsan_flow_ipv4_rule *rule,
++				 const struct hsan_flow_ipv4_rule *reverse)
++{
++	direction->match = (struct hsan_woe_ipv4_tuple) {
++		.src_addr = rule->match.src_addr, .dst_addr = rule->match.dst_addr,
++		.src_port = rule->match.src_port, .dst_port = rule->match.dst_port,
++	};
++	direction->edit = (struct hsan_woe_ipv4_tuple) {
++		.src_addr = rule->edit.src_addr, .dst_addr = rule->edit.dst_addr,
++		.src_port = rule->edit.src_port, .dst_port = rule->edit.dst_port,
++	};
++	ether_addr_copy(direction->ingress_mac, reverse->src_mac);
++	ether_addr_copy(direction->src_mac, rule->src_mac);
++	ether_addr_copy(direction->dst_mac, rule->dst_mac);
++}
++
++static int hsan_woe_ft_add_pair(void *context, const struct hsan_ft_path paths[2],
++			       struct hsan_ft_hw_flow **hw)
++{
++	struct hsan_woe *owner = context;
++	struct hsan_woe_ipv4_pair pair = {};
++	struct hsan_ft_hw_flow *flow;
++	const struct hsan_flow_ipv4_rule *down, *up;
++	unsigned int first;
++	bool owned = false;
++	int ret = -EBUSY;
++
++	*hw = NULL;
++	mutex_lock(&woe_lock);
++	if (!hsan_woe_ft_admission(owner))
++		goto unlock;
++	ret = -EOPNOTSUPP;
++	if (!hsan_woe_ft_pair_ports(owner, paths[0].ingress, paths[0].egress) ||
++	    paths[0].ingress != paths[1].egress || paths[0].egress != paths[1].ingress)
++		goto unlock;
++	first = paths[0].ingress == owner->ft_wlan;
++	down = paths[first].rule;
++	up = paths[!first].rule;
++	if (down->protocol != up->protocol ||
++	    !ether_addr_equal(down->dst_mac, owner->station.mac) ||
++	    !ether_addr_equal(down->src_mac, owner->ft_wlan->dev_addr) ||
++	    !ether_addr_equal(up->src_mac, paths[first].ingress->dev_addr))
++		goto unlock;
++	hsan_woe_ft_direction(&pair.dir[0], down, up);
++	hsan_woe_ft_direction(&pair.dir[1], up, down);
++	flow = kzalloc(sizeof(*flow), GFP_KERNEL);
++	if (!flow) {
++		ret = -ENOMEM;
++		goto unlock;
++	}
++	pair.protocol = down->protocol;
++	pair.cookie = get_random_u64() ?: 1;
++	ret = hsan_pie_woe_flow_add(&pair, &owned, hsan_woe_watchdog_ready, owner);
++	if (!owned) {
++		kfree(flow);
++		goto unlock;
++	}
++	flow->cookie = pair.cookie;
++	flow->generation = owner->station.ptk_generation;
++	flow->first_direction = first;
++	list_add_tail(&flow->list, &owner->ft_flows);
++	*hw = flow;
++	if (!ret) {
++		owner->ft_tx_pending = true;
++		dev_info(owner->wlan, "WOE flowtable cookie=%llu peer=%u PTK=%u pair installed\n",
++			 pair.cookie, owner->station.main_peer, flow->generation);
++	}
++unlock:
++	mutex_unlock(&woe_lock);
++	return ret;
++}
++
++static int hsan_woe_ft_wait_quiet(struct hsan_woe *owner,
++				  struct hsan_woe_retire_sample *after, const char *phase)
++{
++	struct hsan_woe_retire_sample before;
++	ktime_t deadline = ktime_add_ms(ktime_get(), 80);
++	int ret;
++
++	while (ktime_before(ktime_get(), deadline)) {
++		/* Retirement holds woe_lock against new A9 submissions. Service
++		 * already queued hardware work while its workers wait on that lock.
++		 */
++		if (owner->scheduler_online && !owner->quarantined) {
++			ret = hsan_woe_service_feedback(owner);
++			if (ret)
++				return ret;
++			ret = hsan_woe_service_n2h(owner);
++			if (ret < 0)
++				return ret;
++		}
++		ret = hsan_woe_ring_sample_retirement(&owner->rings, owner->station.main_peer,
++						     0, HSAN_WOE_BA_NEXT_SLOT, &before);
++		if (ret && ret != -EAGAIN)
++			return ret;
++		usleep_range(1000, 2000);
++		if (ret)
++			continue;
++		ret = hsan_woe_ring_sample_retirement(&owner->rings, owner->station.main_peer,
++						     0, before.ba_slot, after);
++		if (ret == -EAGAIN)
++			continue;
++		if (ret)
++			return ret;
++		if (hsan_woe_canary_queues_empty(&before) && hsan_woe_canary_queues_empty(after) &&
++		    hsan_woe_canary_same_tx(&before, after))
++			return 0;
++	}
++	hsan_woe_observe_queues(owner, phase, HSAN_WOE_BA_NEXT_SLOT, after);
++	return -EBUSY;
++}
++
++static int hsan_woe_ft_remove_pair(void *context, struct hsan_ft_hw_flow *hw)
++{
++	struct hsan_woe *owner = context;
++	int ret = 0;
++
++	mutex_lock(&woe_lock);
++	if (!hw->withdrawn)
++		ret = hsan_pie_woe_flow_remove(hw->cookie, hsan_woe_watchdog_ready, owner);
++	if (ret) {
++		hsan_woe_scheduler_fault(owner, "flowtable retirement", ret);
++		goto unlock;
++	}
++	dev_info(owner->wlan, "WOE flowtable cookie=%llu PTK=%u pair retired\n",
++		 hw->cookie, hw->generation);
++	list_del(&hw->list);
++	kfree(hw);
++unlock:
++	mutex_unlock(&woe_lock);
++	return ret;
++}
++
++static int hsan_woe_ft_stats(void *context, struct hsan_ft_hw_flow *hw,
++			     unsigned int direction, struct hsan_ft_stats *stats)
++{
++	struct hsan_woe *owner = context;
++	u64 packets, bytes;
++	int ret = -ENOENT;
++
++	if (direction > 1)
++		return -EINVAL;
++	mutex_lock(&woe_lock);
++	if (hw->withdrawn || owner->quarantined ||
++	    hw->generation != owner->station.ptk_generation)
++		goto unlock;
++	ret = hsan_pie_woe_flow_stats(hw->cookie, direction ^ hw->first_direction, &packets,
++				     &bytes, hsan_woe_watchdog_ready, owner);
++	if (!ret) {
++		*stats = (struct hsan_ft_stats) {
++			.packets = packets - hw->packets[direction],
++			.bytes = bytes - hw->bytes[direction],
++		};
++		if (stats->packets)
++			dev_dbg(owner->wlan,
++				"WOE flowtable cookie=%llu stats direction=%u frames=%llu raw_octets=%llu delta_frames=%llu delta_raw_octets=%llu\n",
++				 hw->cookie, direction ^ hw->first_direction, packets, bytes,
++				 stats->packets, stats->bytes);
++		hw->packets[direction] = packets;
++		hw->bytes[direction] = bytes;
++	}
++unlock:
++	mutex_unlock(&woe_lock);
++	return ret;
++}
++
++static const struct hsan_ft_backend hsan_woe_ft_backend = {
++	.ready = hsan_woe_ft_ready,
++	.supports = hsan_woe_ft_supports,
++	.admit = hsan_woe_ft_admit,
++	.add_pair = hsan_woe_ft_add_pair,
++	.remove_pair = hsan_woe_ft_remove_pair,
++	.stats = hsan_woe_ft_stats,
++};
++
++int hsan_woe_setup_tc(struct net_device *dev, enum tc_setup_type type, void *data)
++{
++	if (!smp_load_acquire(&woe.ft_initialized))
++		return -EOPNOTSUPP;
++	return hsan_ft_setup_tc(&woe.ft, dev, type, data);
++}
++
++static bool hsan_woe_ft_gate(struct net_device *dev, bool closed)
++{
++	bool handled = false;
++
++	mutex_lock(&woe_lock);
++	if (dev == woe.ft_wlan) {
++		woe.ft_wlan_closed = closed;
++		handled = true;
++	} else if (hsan_pie_woe_endpoint(dev)) {
++		woe.ft_lan_closed = closed;
++		handled = true;
++	}
++	mutex_unlock(&woe_lock);
++	return handled;
++}
++
++int hsan_woe_ft_quiesce(struct net_device *dev)
++{
++	if (!dev || !smp_load_acquire(&woe.ft_initialized) || !hsan_woe_ft_gate(dev, true))
++		return 0;
++	return hsan_ft_quiesce(&woe.ft, dev);
++}
++
++void hsan_woe_ft_resume(struct net_device *dev)
++{
++	if (dev && smp_load_acquire(&woe.ft_initialized))
++		hsan_woe_ft_gate(dev, false);
++}
++#endif
++
++static void hsan_woe_canary_hw_sample(const struct hsan_woe_retire_sample *sample,
++				    struct hsan_woe_ba_hw_sample *ba)
++{
++	/* On HBMB, the DDR-backed XOE command and MQOE DMA address coincide. */
++	*ba = (struct hsan_woe_ba_hw_sample) {
++		.mac_base = sample->ba_mac,
++		.quark_base = sample->ba_mqoe,
++		.depth = sample->ba_depth,
++		.producer = sample->ba_producer,
++		.consumer = sample->ba_consumer,
++	};
++}
++
++static bool hsan_woe_canary_identity(const struct hsan_woe_canary_arm *arm)
++{
++	return woe.station.valid && woe.station.main_peer == arm->peer &&
++	       woe.station.link_peer == arm->link && woe.station.ptk_generation == arm->generation &&
++	       ether_addr_equal(woe.station.mac, arm->mac);
++}
++
++int hsan_woe_canary_arm(struct device *wlan, u64 cookie)
++{
++	struct hsan_woe_canary_arm *arm = &woe.canary;
++	int ret = -ENOENT;
++
++	if (!cookie)
++		return -EINVAL;
++	mutex_lock(&woe_lock);
++	if (woe.wlan != wlan || !woe.station.valid || !woe.station.tx_enabled ||
++	    !woe.scheduler_online || woe.quarantined || woe.static_cookie != cookie ||
++	    !woe.static_ptk_generation || woe.static_ptk_generation != woe.station.ptk_generation)
++		goto unlock;
++	arm->cookie = 0;
++	ret = hsan_woe_observe_queues(&woe, "canary-arm", HSAN_WOE_BA_NEXT_SLOT, &arm->before);
++	if (ret)
++		goto unlock;
++	if (!hsan_woe_canary_queues_empty(&arm->before)) {
++		ret = -EBUSY;
++		goto unlock;
++	}
++	arm->cookie = cookie;
++	arm->generation = woe.static_ptk_generation;
++	arm->peer = woe.station.main_peer;
++	arm->link = woe.station.link_peer;
++	ether_addr_copy(arm->mac, woe.station.mac);
++	dev_info(wlan, "WOE canary armed cookie=%llu peer=%u link=%u PTK=%u TID=0 slot=%u producer=%#x\n",
++		 cookie, arm->peer, arm->link, arm->generation, arm->before.ba_slot,
++		 arm->before.ba_producer);
++unlock:
++	mutex_unlock(&woe_lock);
++	return ret;
++}
++
++static bool hsan_woe_canary_one_submission(const struct hsan_woe_retire_sample *before,
++					  const struct hsan_woe_retire_sample *after)
++{
++	u32 tx = before->tid[0].msdu_tx;
++	u16 depth = BIT(FIELD_GET(GENMASK(19, 16), tx));
++	unsigned int tid;
++
++	if (depth < 2 || ((u16)tx & ~(WOE_CANARY_PHASE | (depth - 1))) ||
++	    (u16)after->tid[0].msdu_tx != hsan_woe_canary_next(tx, depth))
++		return false;
++	for (tid = 1; tid < ARRAY_SIZE(before->tid); tid++)
++		if ((u16)before->tid[tid].msdu_tx != (u16)after->tid[tid].msdu_tx)
++			return false;
++	return true;
++}
++
++static int hsan_woe_canary_capture(const struct hsan_woe_canary_arm *arm,
++				  struct hsan_woe_ba_completion *completion)
++{
++	const struct hsan_woe_retire_sample *before = &arm->before;
++	struct hsan_woe_retire_sample after;
++	u32 info;
++	int ret;
++
++	ret = hsan_woe_observe_queues(&woe, "canary-completion", before->ba_slot, &after);
++	if (ret)
++		return ret;
++	info = le32_to_cpu(after.ba_row[3]);
++	if (after.ba_producer != hsan_woe_canary_next(before->ba_producer, before->ba_depth) ||
++	    !hsan_woe_canary_one_submission(before, &after) ||
++	    (FIELD_GET(WOE_CANARY_BA_PEER, info) != arm->peer &&
++	     FIELD_GET(WOE_CANARY_BA_PEER, info) != arm->link) ||
++	    FIELD_GET(WOE_CANARY_BA_TID, info) ||
++	    !memcmp(before->ba_row, after.ba_row, sizeof(after.ba_row)))
++		return -ESTALE;
++	hsan_woe_canary_hw_sample(before, &completion->before);
++	hsan_woe_canary_hw_sample(&after, &completion->after);
++	completion->ptk_generation = arm->generation;
++	completion->link_peer = arm->link;
++	completion->tid = 0;
++	memcpy(completion->old_row, before->ba_row, sizeof(completion->old_row));
++	memcpy(completion->dma_row, after.ba_row, sizeof(completion->dma_row));
++	return 0;
++}
++
++struct hsan_woe_canary_retirement {
++	const struct hsan_woe_canary_arm *arm;
++	struct hsan_woe_retire_sample quiet;
++	u64 retired_flow;
++	u8 last_wcpu_cookie;
++};
++
++static int hsan_woe_canary_check_retired(void *context,
++					const struct hsan_woe_ba_completion *completion,
++					struct hsan_woe_ba_hw_sample *hardware)
++{
++	struct hsan_woe_canary_retirement *proof = context;
++	const struct hsan_woe_canary_arm *arm = proof->arm;
++	struct hsan_woe_retire_sample before, after;
++	u16 slot = arm->before.ba_slot;
++	u8 cookie;
++	int ret;
++
++	lockdep_assert_held(&woe_lock);
++	if (!proof->retired_flow || woe.static_cookie || woe.station.tx_enabled ||
++	    woe.scheduler_online || woe.quarantined || !hsan_woe_canary_identity(arm) ||
++	    completion->ptk_generation != arm->generation || completion->link_peer != arm->link)
++		return -ESTALE;
++	ret = hsan_woe_observe_queues(&woe, "canary-before-0x13de", slot, &before);
++	if (ret)
++		return ret;
++	ret = hsan_woe_wcpu_query_empty(woe.wlan, arm->mac, &cookie);
++	if (ret)
++		return ret;
++	if (cookie == proof->last_wcpu_cookie)
++		return -ESTALE;
++	ret = hsan_woe_observe_queues(&woe, "canary-after-0x13de", slot, &after);
++	if (ret)
++		return ret;
++	if (!hsan_woe_canary_queues_empty(&after) ||
++	    !hsan_woe_canary_one_submission(&arm->before, &after) ||
++	    !hsan_woe_canary_same_queues(&before, &after))
++		return -EBUSY;
++	/* RX has its own completion pool and can drain between the two checks. */
++	if (proof->quiet.ba_depth && !hsan_woe_canary_same_tx(&proof->quiet, &after))
++		return -EBUSY;
++	proof->quiet = after;
++	proof->last_wcpu_cookie = cookie;
++	hsan_woe_canary_hw_sample(&after, hardware);
++	dev_info(woe.wlan, "WOE canary cookie=%llu slot=%u PTK=%u stable WCPU 0x13de cookie=%u\n",
++		 proof->retired_flow, slot, arm->generation, cookie);
++	return 0;
++}
++
++int hsan_woe_canary_remove(struct device *wlan, u64 cookie)
++{
++	struct hsan_woe_canary_arm *arm = &woe.canary;
++	struct hsan_woe_canary_retirement proof = { .arm = arm };
++	struct hsan_woe_ba_completion completion;
++	struct hsan_woe_ba_canary_trace trace = {};
++	unsigned int tid;
++	int captured, ret = -ENOENT;
++
++	if (!cookie)
++		return -EINVAL;
++	mutex_lock(&woe_lock);
++	if (woe.wlan != wlan || woe.quarantined || cookie != woe.static_cookie ||
++	    cookie != arm->cookie || woe.static_ptk_generation != arm->generation ||
++	    !woe.station.tx_enabled || !hsan_woe_canary_identity(arm))
++		goto unlock;
++	captured = hsan_woe_canary_capture(arm, &completion);
++	ret = hsan_woe_sta_block_locked(wlan, arm->peer, &proof.last_wcpu_cookie);
++	if (ret)
++		goto unlock;
++	if (captured) {
++		ret = captured;
++		dev_info(wlan, "WOE canary cookie=%llu completion evidence err=%d\n", cookie, ret);
++		goto unlock;
++	}
++	proof.retired_flow = cookie;
++	ret = hsan_woe_pool_canary(&woe.pool, &completion, hsan_woe_canary_check_retired,
++				  &proof, WOE_CANARY_WAIT_MS, &trace);
++	if (woe.pool.quarantined)
++		woe.quarantined = true;
++	if (!ret) {
++		woe.reconnect.cookie = cookie;
++		woe.reconnect.generation = arm->generation;
++		woe.reconnect.ba_cursor = completion.after.producer;
++		for (tid = 0; tid < ARRAY_SIZE(woe.reconnect.msdu_producer); tid++)
++			woe.reconnect.msdu_producer[tid] = proof.quiet.tid[tid].msdu_tx;
++	}
++	dev_info(wlan,
++		 "WOE canary cookie=%llu PTK=%u slot=%u result=%d wrote=%llu checked=%llu original=%16phN pattern=%16phN immediate=%16phN delayed=%16phN\n",
++		 cookie, arm->generation, trace.slot, ret, trace.written_ns, trace.checked_ns,
++		 trace.original, trace.canary, trace.immediate, trace.delayed);
++unlock:
++	mutex_unlock(&woe_lock);
++	return ret;
++}
++
++static int hsan_woe_clear_words(u16 id, unsigned int byte_offset, unsigned int count)
++{
++	const struct hsan_woe_table *table = hsan_woe_pool_table(&woe.pool, id);
++	const u32 zero[4] = {};
++	unsigned int word;
++	int ret;
++
++	if (!table || !count || count > ARRAY_SIZE(zero))
++		return -EINVAL;
++	ret = hsan_woe_cop_write_table(&woe.cop, id, byte_offset, zero, count);
++	if (ret)
++		return ret;
++	for (word = 0; word < count; word++)
++		if (readl(table->base + byte_offset + word * sizeof(u32)))
++			return -EIO;
++	return 0;
++}
++
++static int hsan_woe_reconnect_quiet(const char *phase)
++{
++	struct hsan_woe_retire_sample before, after;
++	unsigned int tid, attempt;
++	int ret;
++
++	for (attempt = 0; attempt < 5; attempt++) {
++		ret = hsan_woe_ring_sample_retirement(&woe.rings, woe.station.main_peer, 0,
++						     HSAN_WOE_BA_NEXT_SLOT, &before);
++		if (ret && ret != -EAGAIN)
++			return ret;
++		usleep_range(1000, 2000);
++		if (ret)
++			continue;
++		ret = hsan_woe_ring_sample_retirement(&woe.rings, woe.station.main_peer, 0,
++						     before.ba_slot, &after);
++		if (ret == -EAGAIN)
++			continue;
++		if (ret)
++			return ret;
++		if (after.ba_producer != woe.reconnect.ba_cursor)
++			return -ESTALE;
++		for (tid = 0; tid < ARRAY_SIZE(after.tid); tid++)
++			if ((u16)after.tid[tid].msdu_tx != woe.reconnect.msdu_producer[tid])
++				return -ESTALE;
++		if (hsan_woe_canary_queues_empty(&after) &&
++		    hsan_woe_canary_same_queues(&before, &after)) {
++			hsan_woe_log_queues(&woe, phase, &after);
++			return 0;
++		}
++	}
++	return -EBUSY;
++}
++
++static int hsan_woe_reconnect_discard_n2h(void)
++{
++	u8 message[HSAN_WOE_N2H_BYTES];
++	unsigned int count;
++	int ret;
++
++	/* No old station notification may cross into the next use of this peer. */
++	for (count = 0; count < WOE_REUSE_N2H_LIMIT; count++) {
++		ret = hsan_woe_cop_pop_n2h(&woe.cop, message);
++		if (ret == -ENODATA) {
++			dev_info(woe.wlan, "WOE retired generation discarded %u residual N2H notifications\n",
++				 count);
++			return 0;
++		}
++		if (ret)
++			return ret;
++	}
++	return -EBUSY;
++}
++
++#if IS_BUILTIN(CONFIG_HSAN_TG1_WIFI) && IS_BUILTIN(CONFIG_NF_FLOW_TABLE)
++static int hsan_woe_stage_generic_reconnect(void)
++{
++	struct hsan_woe_retire_sample sample;
++	unsigned int tid, attempt;
++	int ret;
++
++	if (!list_empty(&woe.ft_flows) || hsan_pie_woe_tcp_ready())
++		return -EBUSY;
++	for (attempt = 0; attempt < 5; attempt++) {
++		ret = hsan_woe_ring_sample_retirement(&woe.rings, woe.station.main_peer, 0,
++						     HSAN_WOE_BA_NEXT_SLOT, &sample);
++		if (ret && ret != -EAGAIN)
++			return ret;
++		if (!ret && hsan_woe_canary_queues_empty(&sample)) {
++			woe.reconnect.generic = true;
++			woe.reconnect.generation = woe.station.ptk_generation;
++			woe.reconnect.ba_cursor = sample.ba_producer;
++			for (tid = 0; tid < ARRAY_SIZE(sample.tid); tid++)
++				woe.reconnect.msdu_producer[tid] = sample.tid[tid].msdu_tx;
++			return 0;
++		}
++		usleep_range(1000, 2000);
++	}
++	return -EBUSY;
++}
++#endif
++
++int hsan_woe_sta_remove(struct device *wlan, u16 main_peer)
++{
++	int ret = 0;
++
++	mutex_lock(&woe_lock);
++	if (woe.wlan != wlan || !woe.station.valid || woe.station.main_peer != main_peer)
++		goto unlock;
++	ret = hsan_woe_sta_block_locked(wlan, main_peer, NULL);
++	if (ret)
++		goto quarantine;
++
++	smp_store_release(&woe.station.valid, false);
++	synchronize_rcu();
++#if IS_BUILTIN(CONFIG_HSAN_TG1_WIFI) && IS_BUILTIN(CONFIG_NF_FLOW_TABLE)
++	if (!woe.reconnect.cookie && !woe.static_used && woe.ft_wlan_closed) {
++		ret = hsan_woe_stage_generic_reconnect();
++		if (ret)
++			goto quarantine;
++	}
++#endif
++	if (!woe.reconnect.cookie && !woe.reconnect.generic) {
++		ret = hsan_woe_clear_words(WOE_REUSE_USER_TABLE, 0, 4);
++		if (ret)
++			goto quarantine;
++		goto unlock;
++	}
++	if (woe.quarantined || woe.static_cookie ||
++	    woe.reconnect.generation != woe.station.ptk_generation) {
++		ret = -ESTALE;
++		goto quarantine;
++	}
++	ret = hsan_pie_woe_station_remove(woe.station.mac, 0, BIT(1), 0,
++					  hsan_woe_watchdog_ready, &woe);
++	if (ret)
++		goto quarantine;
++	ret = hsan_woe_reconnect_quiet("reconnect-before-fw-delete");
++	if (ret)
++		goto quarantine;
++	woe.reconnect.waiting_fw_delete = true;
++	dev_info(wlan, "WOE peer %u PTK %u cookie=%llu generic=%u awaiting HCC DEL_STA acknowledgement\n",
++		 main_peer, woe.reconnect.generation, woe.reconnect.cookie, woe.reconnect.generic);
++	goto unlock;
++
++quarantine:
++	woe.quarantined = true;
++	dev_err(wlan, "WOE peer %u delete preparation failed: %d\n", main_peer, ret);
++unlock:
++	mutex_unlock(&woe_lock);
++	return ret;
++}
++
++int hsan_woe_sta_fw_deleted(struct device *wlan, u16 main_peer, const u8 *mac)
++{
++	const struct hsan_woe_table *links;
++	unsigned int tid, link_offset = main_peer * sizeof(u32);
++	int ret = 0;
++
++	if (!mac)
++		return -EINVAL;
++	mutex_lock(&woe_lock);
++	if (woe.wlan != wlan || (!woe.reconnect.cookie && !woe.reconnect.generic))
++		goto unlock;
++	if (!woe.reconnect.waiting_fw_delete || woe.quarantined ||
++	    !woe.station_used || woe.station.valid || woe.station.tx_enabled ||
++	    woe.station.main_peer != main_peer || !ether_addr_equal(woe.station.mac, mac) ||
++	    woe.station.ptk_generation != woe.reconnect.generation) {
++		ret = -ESTALE;
++		goto quarantine;
++	}
++	ret = hsan_woe_reconnect_quiet("reconnect-after-fw-delete");
++	if (ret)
++		goto quarantine;
++	links = hsan_woe_pool_table(&woe.pool, WOE_REUSE_LINK_TABLE);
++	if (!links || links->stride != sizeof(u32) || main_peer >= links->depth ||
++	    ioread32be(links->base + link_offset) != WOE_REUSE_BLOCKED_LINK) {
++		ret = -ESTALE;
++		goto quarantine;
++	}
++	if (woe.reconnect.cookie) {
++		ret = hsan_pie_woe_static_tcp_finalize(woe.reconnect.cookie,
++						       hsan_woe_watchdog_ready, &woe);
++		if (ret)
++			goto quarantine;
++	}
++	ret = hsan_woe_clear_words(WOE_REUSE_LINK_TABLE, link_offset, 1);
++	if (ret)
++		goto quarantine;
++	ret = hsan_woe_clear_words(WOE_REUSE_USER_TABLE, 0, 4);
++	if (ret)
++		goto quarantine;
++	for (tid = 0; tid < HSAN_WOE_TIDS; tid++) {
++		ret = hsan_woe_clear_words(WOE_REUSE_REORDER_TABLE, tid * 4 * sizeof(u32), 4);
++		if (ret)
++			goto quarantine;
++	}
++	ret = hsan_pie_woe_rx_drained(hsan_woe_watchdog_ready, &woe);
++	if (ret)
++		goto quarantine;
++	ret = hsan_woe_reconnect_quiet("reconnect-before-release");
++	if (ret)
++		goto quarantine;
++	ret = hsan_woe_reconnect_discard_n2h();
++	if (ret)
++		goto quarantine;
++	cancel_work(&woe.schedule_work);
++	cancel_work(&woe.feedback_work);
++	synchronize_rcu();
++	woe.retired_generation = woe.reconnect.generation;
++	woe.reused_station = true;
++	WRITE_ONCE(woe.rekey_generation, 0);
++	woe.rekey_verified = false;
++	dev_info(wlan, "WOE HCC DEL_STA acknowledged peer %u PTK %u cookie=%llu resources available\n",
++		 main_peer, woe.retired_generation, woe.reconnect.cookie);
++	woe.reconnect = (struct hsan_woe_reconnect) {};
++	woe.station_used = false;
++	goto unlock;
++
++quarantine:
++	woe.quarantined = true;
++	dev_err(wlan, "WOE peer %u reuse quarantine after HCC DEL_STA: %d\n", main_peer, ret);
++unlock:
++	mutex_unlock(&woe_lock);
++	return ret;
++}
++
++int hsan_woe_xmit(struct device *wlan, struct sk_buff *skb,
++		   u16 main_peer, u32 ptk_generation, u8 tid)
++{
++	const struct hsan_woe_tx_peer peer = {};
++	int ret = -ENODEV;
++
++	mutex_lock(&woe_lock);
++	if (woe.wlan == wlan && woe.station.valid && woe.station.tx_enabled &&
++	    !woe.quarantined && woe.station.main_peer == main_peer &&
++	    woe.station.ptk_generation == ptk_generation)
++		ret = hsan_pie_woe_xmit(skb, &peer, tid);
++	mutex_unlock(&woe_lock);
++	return ret;
++}
++
++MODULE_FIRMWARE(HBMB_WOE_FIRMWARE);
+--- a/include/linux/hsan-woe-static.h
++++ b/include/linux/hsan-woe-static.h
+@@ -9,28 +9,29 @@
+ 
+ struct net_device;
+ 
+-struct hsan_woe_tcp_tuple {
++struct hsan_woe_ipv4_tuple {
+ 	__be32 src_addr;
+ 	__be32 dst_addr;
+ 	__be16 src_port;
+ 	__be16 dst_port;
+ };
+ 
+-struct hsan_woe_tcp_direction {
+-	struct hsan_woe_tcp_tuple match;
+-	struct hsan_woe_tcp_tuple edit;
++struct hsan_woe_ipv4_direction {
++	struct hsan_woe_ipv4_tuple match;
++	struct hsan_woe_ipv4_tuple edit;
+ 	u8 ingress_mac[ETH_ALEN];
+ 	u8 src_mac[ETH_ALEN];
+ 	u8 dst_mac[ETH_ALEN];
+ };
+ 
+ /* Direction 0 receives on GEMAC2. Direction 1 receives from the WOE STA. */
+-struct hsan_woe_tcp_pair {
++struct hsan_woe_ipv4_pair {
+ 	u64 cookie;
+-	struct hsan_woe_tcp_direction dir[2];
++	struct hsan_woe_ipv4_direction dir[2];
+ 	u16 woe_user;
+ 	u8 pfe_vap;
+ 	u8 tid;
++	u8 protocol;
+ };
+ 
+ /* Bench tuples are AX211 192.168.77.2:sta_port -> GEMAC2 192.0.2.2:42778. */
+@@ -47,10 +48,15 @@
+ };
+ 
+ #if IS_REACHABLE(CONFIG_HSAN_HBMB_PIE)
++int hsan_pie_woe_flow_add(const struct hsan_woe_ipv4_pair *pair, bool *owned,
++			  int (*watchdog_ready)(void *), void *context);
++int hsan_pie_woe_flow_remove(u64 cookie, int (*watchdog_ready)(void *), void *context);
++int hsan_pie_woe_flow_stats(u64 cookie, unsigned int direction, u64 *packets, u64 *bytes,
++			    int (*watchdog_ready)(void *), void *context);
+ bool hsan_pie_woe_endpoint(const struct net_device *dev);
+ int hsan_pie_woe_tcp_ready(void);
+ /* A true result reserves the cookie until hardware has been retired, even on error. */
+-int hsan_pie_woe_tcp_add(const struct hsan_woe_tcp_pair *pair, bool *retirement_required,
++int hsan_pie_woe_tcp_add(const struct hsan_woe_ipv4_pair *pair, bool *retirement_required,
+ 			 int (*watchdog_ready)(void *), void *context);
+ /* Returns cumulative NAPT frames and hardware octets for one direction. */
+ int hsan_pie_woe_tcp_stats(u64 cookie, unsigned int direction, u64 *packets, u64 *bytes,
+@@ -61,6 +67,25 @@
+ /* Call only after this cookie has passed the station DMA retirement and canary. */
+ int hsan_pie_woe_static_tcp_finalize(u64 cookie, int (*watchdog_ready)(void *), void *context);
+ #else
++static inline int hsan_pie_woe_flow_add(const struct hsan_woe_ipv4_pair *pair, bool *owned,
++				       int (*watchdog_ready)(void *), void *context)
++{
++	*owned = false;
++	return -ENODEV;
++}
++
++static inline int hsan_pie_woe_flow_remove(u64 cookie, int (*watchdog_ready)(void *),
++					  void *context)
++{
++	return -ENODEV;
++}
++
++static inline int hsan_pie_woe_flow_stats(u64 cookie, unsigned int direction, u64 *packets,
++					 u64 *bytes, int (*watchdog_ready)(void *), void *context)
++{
++	return -ENODEV;
++}
++
+ static inline bool hsan_pie_woe_endpoint(const struct net_device *dev)
+ {
+ 	return false;
+@@ -71,7 +96,7 @@
+ 	return -ENODEV;
+ }
+ 
+-static inline int hsan_pie_woe_tcp_add(const struct hsan_woe_tcp_pair *pair,
++static inline int hsan_pie_woe_tcp_add(const struct hsan_woe_ipv4_pair *pair,
+ 				      bool *retirement_required,
+ 				      int (*watchdog_ready)(void *), void *context)
+ {
+--- a/include/linux/hsan-woe.h
++++ b/include/linux/hsan-woe.h
+@@ -15,12 +15,14 @@
+ 
+ #define HSAN_WOE_BAND1_PORT	1
+ #define HSAN_WOE_RX_REASON_ETH	33
++#define HSAN_WOE_RX_REASON_NAPT_MISS	74
+ #define HSAN_WOE_RX_REASON_TCP_CTRL	76
+ #define HSAN_WOE_RX_REASON_RAW	109
+ 
+ static inline bool hsan_woe_ethernet_reason(u8 reason)
+ {
+-	return reason == HSAN_WOE_RX_REASON_ETH || reason == HSAN_WOE_RX_REASON_TCP_CTRL;
++	return reason == HSAN_WOE_RX_REASON_ETH || reason == HSAN_WOE_RX_REASON_NAPT_MISS ||
++	       reason == HSAN_WOE_RX_REASON_TCP_CTRL;
+ }
+ 
+ struct hsan_pie_woe_rx {

@@ -24,6 +24,9 @@ Stage 6n–6o 实现标准 nftables 动态硬件流，并修正 RX BA 邮箱字�
 
 Stage 6p–6u 记录 HE80 性能对照、DFS 门控、雷达消息处理和 HE160 实验。Stage 6u open-3 在 AX211 上取得双向 2402 Mb/s 关联；open-4 验证软件雷达注入后的停发和同次启动内重新准入限制，真实雷达及跨重启停用期限仍待验收。
 
+Stage 6v 将动态硬件卸载扩展至最多 64 对 IPv4 TCP／UDP 流，并验证多流生命周期和满表回退。HE160 P8 下行一次实测 739.077 Mb/s；吞吐波动、真实雷达及跨重启停用期限仍待进一步验证。
+
+- [Stage 6v 多流硬件卸载与实机结果](docs/stage6v-multiflow.md)
 - [Stage 6p–6u 性能与 HE160 实验](docs/stage6u-he160.md)
 - [Stage 6n–6o 动态卸载与实机结果](docs/stage6o-hw-offload.md)
 - [Stage 6h–6m 硬件转发进展与限制](docs/stage6m-hw-offload.md)

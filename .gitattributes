@@ -37,3 +37,5 @@ port/stage6t_he160/** -text whitespace=cr-at-eol
 port/stage6t_he160/**/*.patch whitespace=cr-at-eol,-blank-at-eol,-blank-at-eof,-space-before-tab
 port/stage6u_he160/** -text whitespace=cr-at-eol
 port/stage6u_he160/**/*.patch whitespace=cr-at-eol,-blank-at-eol,-blank-at-eof,-space-before-tab
+port/stage6v_multiflow/** -text whitespace=cr-at-eol
+port/stage6v_multiflow/**/*.patch whitespace=cr-at-eol,-blank-at-eol,-blank-at-eof,-space-before-tab
