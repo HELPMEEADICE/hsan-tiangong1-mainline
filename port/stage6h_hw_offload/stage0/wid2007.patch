@@ -1,0 +1,208 @@
+--- a/boot.c
++++ b/boot.c
+@@ -101,6 +101,7 @@
+ #define TG1_CFG_STA_INFO	2001
+ #define TG1_CFG_STA_STATE	2002
+ #define TG1_CFG_STA_RATES	2005
++#define TG1_CFG_STA_CAPS	2007
+ #define TG1_CFG_STA_TX_DEPTH	2003
+ #define TG1_PROTOCOL_11A	0
+ #define TG1_PROTOCOL_11G	4
+@@ -241,6 +242,8 @@
+ 	u16 id;
+ 	u32 flags;
+ 	bool pairwise_key;
++	bool protected_ip_rx;
++	bool sta_caps_sent;
+ 	unsigned long associated_at;
+ 	u8 rates[TG1_STA_RATE_LEN];
+ 	struct tg1_rx_ba *rx_ba[TG1_TX_TID_COUNT];
+@@ -298,6 +301,7 @@
+ 	bool paused;
+ 	bool generic_notify;
+ 	bool rx_ba_only;
++	bool replay_sta_caps;
+ 	u32 irqs;
+ 	u64 reports;
+ 	u64 bad_reports;
+@@ -2570,6 +2574,10 @@
+ 		if ((group ? !wifi->group_keys : !sta->pairwise_key) ||
+ 		    !ieee80211_has_protected(fc))
+ 			goto unlock;
++		if (wifi->native_tx.replay_sta_caps && wifi->ap_vap &&
++		    is_unicast_ether_addr(ether->h_dest) &&
++		    (ether->h_proto == htons(ETH_P_IP) || ether->h_proto == htons(ETH_P_IPV6)))
++			WRITE_ONCE(sta->protected_ip_rx, true);
+ 	}
+ 	if (tid < TG1_TX_TID_COUNT && sta->rx_ba[tid] && ieee80211_is_data_qos(fc))
+ 		tg1_rx_ba_buffer(sta->rx_ba[tid], IEEE80211_SEQ_TO_SN(get_unaligned_le16(buffer + TG1_RX_SEQ_CTRL)),
+@@ -3035,6 +3043,8 @@
+ 	}
+ 	if (!err) {
+ 		spin_lock_bh(&wifi->rx_sta_lock);
++		if (!(flags & authorized))
++			WRITE_ONCE(sta->protected_ip_rx, false);
+ 		sta->flags = flags;
+ 		spin_unlock_bh(&wifi->rx_sta_lock);
+ 	}
+@@ -3121,6 +3131,48 @@
+ 	return tg1_send_sync(wifi, message, sizeof(message));
+ }
+ 
++static bool tg1_retire_data_tx(struct tg1_wifi *wifi)
++{
++	if (READ_ONCE(wifi->data_wait_id) == U8_MAX)
++		return true;
++	if (!try_wait_for_completion(&wifi->data_done))
++		return false;
++	WRITE_ONCE(wifi->data_wait_id, U8_MAX);
++	return true;
++}
++
++static bool tg1_prepare_sta_caps(struct tg1_wifi *wifi, struct tg1_station *sta, __be16 protocol)
++{
++	/* Reference single-link AX211 HE80 capability word. */
++	u8 caps[24] = { 0x03, 0x54, 0x00, 0x0a };
++	int err;
++
++	if (!wifi->native_tx.replay_sta_caps || !wifi->ap_vap || !wifi->protected_ap)
++		return true;
++	if (!sta->pairwise_key || !(sta->flags & BIT(NL80211_STA_FLAG_AUTHORIZED)) ||
++	    !READ_ONCE(sta->protected_ip_rx) || !tg1_retire_data_tx(wifi))
++		return false;
++	if (!sta->rates[2] || wifi->ap_chandef.chan->band != NL80211_BAND_5GHZ ||
++	    wifi->ap_chandef.width != NL80211_CHAN_WIDTH_80 ||
++	    get_unaligned_le16(sta->rates + 21) != 0xfffa ||
++	    get_unaligned_le16(sta->rates + 23) != 0xfffa ||
++	    sta->sta_caps_sent)
++		return true;
++	if (protocol != htons(ETH_P_IP) && protocol != htons(ETH_P_IPV6))
++		return false;
++
++	put_unaligned_le16(sta->id, caps + 16);
++	err = tg1_configure_vap(wifi, TG1_AP_VAP, TG1_CFG_STA_CAPS, caps, sizeof(caps));
++	if (err) {
++		dev_warn_ratelimited(wifi->dev, "WID 2007 submission failed for peer %u: %d\n",
++				     sta->id, err);
++		return false;
++	}
++	sta->sta_caps_sent = true;
++	dev_info(wifi->dev, "WID 2007 submitted after CCMP data RX for peer %u\n", sta->id);
++	return true;
++}
++
+ static void tg1_tx_maybe_addba(struct tg1_wifi *wifi, struct tg1_station *sta)
+ {
+ 	u16 window = sta->rates[2] ? TG1_BA_MPDU_WINDOW : 64;
+@@ -3274,6 +3326,7 @@
+ 			spin_lock_bh(&wifi->rx_sta_lock);
+ 			if (pairwise) {
+ 				sta->pairwise_key = true;
++				WRITE_ONCE(sta->protected_ip_rx, false);
+ 				if (wifi->sta_link.connected)
+ 					sta->flags |= BIT(NL80211_STA_FLAG_AUTHORIZED);
+ 			} else {
+@@ -3306,10 +3359,12 @@
+ 		err = tg1_configure_vap(wifi, tg1_active_vap(wifi), TG1_CFG_DEL_KEY, key, sizeof(key));
+ 		if (!err) {
+ 			spin_lock_bh(&wifi->rx_sta_lock);
+-			if (pairwise)
++			if (pairwise) {
+ 				sta->pairwise_key = false;
+-			else
++				WRITE_ONCE(sta->protected_ip_rx, false);
++			} else {
+ 				wifi->group_keys &= ~BIT(index);
++			}
+ 			spin_unlock_bh(&wifi->rx_sta_lock);
+ 		}
+ 	}
+@@ -3748,6 +3803,20 @@
+ 	.get_channel = tg1_get_channel,
+ };
+ 
++static bool tg1_ap_has_group_recipient(struct tg1_wifi *wifi)
++{
++	unsigned int i;
++
++	for (i = 0; i < TG1_MAX_STATIONS; i++) {
++		const struct tg1_station *sta = &wifi->stations[i];
++
++		if (sta->id && (sta->flags & BIT(NL80211_STA_FLAG_AUTHORIZED)) &&
++		    (!wifi->protected_ap || sta->pairwise_key))
++			return true;
++	}
++	return false;
++}
++
+ static int tg1_data_tx(struct tg1_wifi *wifi, const struct sk_buff *skb, u32 *completion_us)
+ {
+ 	static const u8 llc[] = { 0xaa, 0xaa, 0x03, 0, 0, 0 };
+@@ -3775,6 +3844,9 @@
+ 		key_installed = sta->pairwise_key;
+ 		fc = IEEE80211_FTYPE_DATA | IEEE80211_FCTL_TODS;
+ 	} else if (is_multicast_ether_addr(ether->h_dest)) {
++		/* No peer can consume a group MPDU before the first station is ready. */
++		if (!tg1_ap_has_group_recipient(wifi))
++			return -ENOLINK;
+ 		user = TG1_AP_VAP - 1;
+ 		key_installed = wifi->group_keys & BIT(wifi->group_key_index);
+ 	} else {
+@@ -3791,17 +3863,15 @@
+ 	    ether->h_proto != htons(ETH_P_PAE)) {
+ 		if (wifi->native_tx.paused)
+ 			return -ESHUTDOWN;
+-		tg1_tx_maybe_addba(wifi, sta);
++		if (tg1_prepare_sta_caps(wifi, sta, ether->h_proto))
++			tg1_tx_maybe_addba(wifi, sta);
+ 		return tg1_native_push(wifi, user, skb);
+ 	}
+-	if (READ_ONCE(wifi->data_wait_id) != U8_MAX) {
+-		/* A timed-out transfer may still reach the MAC. Retire it before
+-		 * reusing its token or submitting another data MPDU.
+-		 */
+-		if (!try_wait_for_completion(&wifi->data_done))
+-			return -EAGAIN;
+-		WRITE_ONCE(wifi->data_wait_id, U8_MAX);
+-	}
++	/* A timed-out transfer may still reach the MAC. Retire it before
++	 * reusing its token or submitting another data MPDU.
++	 */
++	if (!tg1_retire_data_tx(wifi))
++		return -EAGAIN;
+ 	body_len = skb->len - ETH_HLEN + sizeof(llc) + sizeof(ether->h_proto);
+ 	length = control + header + body_len;
+ 	frame = kzalloc(length, GFP_KERNEL);
+@@ -3860,13 +3930,20 @@
+ 		err = tg1_send_sync(wifi, frame, length);
+ 		if (!err) {
+ 			if (!wait_for_completion_timeout(&wifi->data_done,
+-							 msecs_to_jiffies(TG1_DATA_TX_TIMEOUT_MS)))
++							 msecs_to_jiffies(TG1_DATA_TX_TIMEOUT_MS))) {
++				dev_warn_ratelimited(wifi->dev,
++						     "HCC data MAC timeout peer %u slot %u ethertype %#06x\n",
++						     user, wifi->data_token, ntohs(ether->h_proto));
+ 				err = -ETIMEDOUT;
+-			else {
++			} else {
+ 				*completion_us = ktime_us_delta(ktime_get(), submitted);
+ 				if (wifi->data_status != 1)
+ 					err = -EIO;
+ 			}
++		} else if (err == -ETIMEDOUT) {
++			dev_warn_ratelimited(wifi->dev,
++					     "HCC data transport timeout peer %u slot %u ethertype %#06x\n",
++					     user, wifi->data_token, ntohs(ether->h_proto));
+ 		}
+ 		if (err != -ETIMEDOUT)
+ 			WRITE_ONCE(wifi->data_wait_id, U8_MAX);
+@@ -4192,6 +4269,9 @@
+ 	} else if (sysfs_streq(buf, "rx-ba-only") && !wifi->ap_vap) {
+ 		wifi->native_tx.rx_ba_only = true;
+ 		err = 0;
++	} else if (sysfs_streq(buf, "replay-sta-caps-2007") && !wifi->ap_vap) {
++		wifi->native_tx.replay_sta_caps = true;
++		err = 0;
+ 	} else if (sysfs_streq(buf, "pause-native-tx") && wifi->native_tx.active) {
+ 		wifi->native_tx.paused = true;
+ 		err = tg1_native_schedule(wifi, false);

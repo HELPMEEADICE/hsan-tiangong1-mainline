@@ -1,0 +1,158 @@
+--- a/drivers/net/ethernet/hisilicon/hsan-pie.c
++++ b/drivers/net/ethernet/hisilicon/hsan-pie.c
+@@ -910,6 +910,12 @@
+ 	HSAN_NAPT_PA_UNCERTAIN,
+ };
+ 
++enum hsan_ingress_test_profile {
++	HSAN_INGRESS_TEST_NONE,
++	HSAN_INGRESS_TEST_IFC,
++	HSAN_INGRESS_TEST_PA,
++};
++
+ struct hsan_napt_slot_query {
+ 	u32 request;
+ 	u32 completion;
+@@ -938,6 +944,9 @@
+ 	u32 ifc_selector_saved;
+ 	u32 ifc_slot0_completion;
+ 	u32 ifc_slot0_staging;
++	u32 ingress_profile_saved;
++	enum hsan_ingress_test_profile ingress_profile;
++	bool ingress_profile_uncertain;
+ 	bool ifc_selector_active;
+ 	bool ifc_selector_uncertain;
+ 	bool ifc_slot0_bypass;
+@@ -1004,6 +1013,68 @@
+ 	return -EIO;
+ }
+ 
++/* Original hi_pfe_init() +0x32c4 and hi_pfe_pa_init() +0x8368 writes. */
++static int hsan_stage1_set_ingress_profile(struct hsan_stage1 *test,
++					   enum hsan_ingress_test_profile profile, bool stock)
++{
++	void __iomem *reg;
++	u32 baseline, stock_value, expected, value;
++	int ret;
++
++	lockdep_assert_held(&test->lock);
++	if (!stock && test->ingress_profile == HSAN_INGRESS_TEST_NONE)
++		return 0;
++	if (test->ingress_profile != HSAN_INGRESS_TEST_NONE && test->ingress_profile != profile)
++		return -EBUSY;
++	if (stock && (test->ingress_profile_uncertain || test->ifc_selector_active ||
++		      test->ifc_selector_uncertain || test->ifc_slot0_bypass ||
++		      test->ifc_slot0_uncertain || test->napt_pa_state != HSAN_NAPT_PA_IDLE))
++		return -EBUSY;
++	if (stock && (test->ifc_state != HSAN_STAGE1_IFC_ACTIVE ||
++		      test->ifc_action_first != STAGE1_IFC_FWD_IP ||
++		      test->napt_test_state != HSAN_NAPT_TEST_ACTIVE))
++		return -EAGAIN;
++
++	switch (profile) {
++	case HSAN_INGRESS_TEST_IFC:
++		reg = test->ifc + 0x20;
++		baseline = 0x00ffffff;
++		stock_value = 0x0707ffff;
++		break;
++	case HSAN_INGRESS_TEST_PA:
++		reg = test->napt_pa_704;
++		baseline = 0;
++		stock_value = 1;
++		break;
++	default:
++		return -EINVAL;
++	}
++	if (!reg)
++		return -EOPNOTSUPP;
++	ret = readl_poll_timeout(test->ifc + IFC_CMD, value, !(value & TABLE_BUSY), 1, 1000);
++	if (ret)
++		return ret;
++	if (stock && test->ingress_profile == HSAN_INGRESS_TEST_NONE) {
++		value = readl(reg);
++		if (value != baseline || readl(test->ifc + STAGE1_IFC_SELECTOR) !=
++					STAGE1_IFC_SELECTOR_MAINLINE)
++			return -EIO;
++		test->ingress_profile_saved = value;
++	}
++	expected = stock ? stock_value : test->ingress_profile_saved;
++	writel(expected, reg);
++	if (readl(reg) == expected) {
++		test->ingress_profile = stock ? profile : HSAN_INGRESS_TEST_NONE;
++		test->ingress_profile_uncertain = false;
++		return 0;
++	}
++
++	writel(test->ingress_profile_saved, reg);
++	test->ingress_profile_uncertain = readl(reg) != test->ingress_profile_saved;
++	test->ingress_profile = test->ingress_profile_uncertain ? profile : HSAN_INGRESS_TEST_NONE;
++	return !stock && !test->ingress_profile_uncertain ? 0 : -EIO;
++}
++
+ /* hi_pfe_ifc_init() (.text+0xdb4) selects zero after publishing stock defaults. */
+ static int hsan_stage1_set_ifc_selector(struct hsan_stage1 *test, bool stock)
+ {
+@@ -1014,7 +1085,8 @@
+ 	lockdep_assert_held(&test->lock);
+ 	if (stock && test->ifc_selector_uncertain)
+ 		return -EIO;
+-	if (stock && (test->ifc_slot0_bypass || test->ifc_slot0_uncertain))
++	if (stock && (test->ifc_slot0_bypass || test->ifc_slot0_uncertain ||
++		      test->ingress_profile != HSAN_INGRESS_TEST_NONE))
+ 		return -EBUSY;
+ 	if (!stock && !test->ifc_selector_active && !test->ifc_selector_uncertain)
+ 		return 0;
+@@ -1085,6 +1157,7 @@
+ 		     test->ifc_action_first != STAGE1_IFC_FWD_GEMAC3))
+ 			return -EAGAIN;
+ 		if (test->ifc_selector_active || test->ifc_selector_uncertain ||
++		    test->ingress_profile != HSAN_INGRESS_TEST_NONE ||
+ 		    readl(test->ifc + STAGE1_IFC_SELECTOR) != STAGE1_IFC_SELECTOR_MAINLINE ||
+ 		    readl(test->ifc + STAGE1_IFC_ACTION) != STAGE1_IFC_CPU_TRAP)
+ 			return -EBUSY;
+@@ -1125,6 +1198,9 @@
+ 
+ 	lockdep_assert_held(&test->lock);
+ 	if (!install) {
++		ret = hsan_stage1_set_ingress_profile(test, test->ingress_profile, false);
++		if (ret)
++			return ret;
+ 		ret = hsan_stage1_set_slot0_bypass(test, false);
+ 		if (ret)
+ 			return ret;
+@@ -1687,7 +1763,8 @@
+ 		return -EOPNOTSUPP;
+ 	ifc_ret = hsan_stage1_set_ifc(test, false);
+ 	if (test->ifc_selector_active || test->ifc_selector_uncertain ||
+-	    test->ifc_slot0_bypass || test->ifc_slot0_uncertain)
++	    test->ifc_slot0_bypass || test->ifc_slot0_uncertain ||
++	    test->ingress_profile != HSAN_INGRESS_TEST_NONE)
+ 		return ifc_ret ?: -EIO;
+ 	if (test->napt_test_state == HSAN_NAPT_TEST_UNCERTAIN)
+ 		return -EIO;
+@@ -1956,6 +2033,10 @@
+ 	seq_printf(m, "NAPT_IFC_SLOT0 bypass=%u uncertain=%u completion=%08x staging_144=%08x\n",
+ 		   test->ifc_slot0_bypass, test->ifc_slot0_uncertain,
+ 		   test->ifc_slot0_completion, test->ifc_slot0_staging);
++	seq_printf(m, "NAPT_GLOBAL_PROFILE ifc=%u pa=%u uncertain=%u saved=%08x\n",
++		   test->ingress_profile == HSAN_INGRESS_TEST_IFC,
++		   test->ingress_profile == HSAN_INGRESS_TEST_PA,
++		   test->ingress_profile_uncertain, test->ingress_profile_saved);
+ 	for (i = 0; i < ARRAY_SIZE(ifc_indices); i++) {
+ 		index = ifc_indices[i];
+ 		seq_printf(m, "IFC_ACTION %u", index);
+@@ -2063,6 +2144,14 @@
+ 		ret = hsan_stage1_set_slot0_bypass(test, true);
+ 	else if (sysfs_streq(line, "ifc-slot0-restore"))
+ 		ret = hsan_stage1_set_slot0_bypass(test, false);
++	else if (sysfs_streq(line, "ifc-profile-stock"))
++		ret = hsan_stage1_set_ingress_profile(test, HSAN_INGRESS_TEST_IFC, true);
++	else if (sysfs_streq(line, "ifc-profile-restore"))
++		ret = hsan_stage1_set_ingress_profile(test, HSAN_INGRESS_TEST_IFC, false);
++	else if (sysfs_streq(line, "pa-parser-stock"))
++		ret = hsan_stage1_set_ingress_profile(test, HSAN_INGRESS_TEST_PA, true);
++	else if (sysfs_streq(line, "pa-parser-restore"))
++		ret = hsan_stage1_set_ingress_profile(test, HSAN_INGRESS_TEST_PA, false);
+ 	else if (sysfs_streq(line, "ifc-install-no-fwd"))
+ 		ret = test->napt_test_state == HSAN_NAPT_TEST_ACTIVE ?
+ 		      hsan_stage1_set_ifc_action(test, true, STAGE1_IFC_FWD_NONE, 0) : -EAGAIN;

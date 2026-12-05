@@ -1,0 +1,102 @@
+--- a/drivers/net/ethernet/hisilicon/hsan-pie.c
++++ b/drivers/net/ethernet/hisilicon/hsan-pie.c
+@@ -846,6 +846,7 @@
+ 	bool napt_fault;
+ 	enum hsan_napt_test_state napt_test_state;
+ 	u32 napt_test_result;
++	int napt_test_error;
+ 	u32 napt_test_slot;
+ 	u8 napt_test_egress;
+ 	u8 napt_test_nhp_ready;
+@@ -1010,17 +1011,30 @@
+ 		words[i] = readl(address + sizeof(*words) * i);
+ }
+ 
+-static int hsan_napt_test_write_action(void __iomem *address, const u32 words[4])
++static bool hsan_napt_test_row_empty(void __iomem *address)
+ {
+ 	const u32 empty[4] = {};
+-	u32 old[4], actual[4];
++	u32 actual[4];
++
++	hsan_napt_test_read_row(address, actual);
++	return !memcmp(actual, empty, sizeof(actual));
++}
++
++static void hsan_napt_test_write_row(void __iomem *address, const u32 words[4])
++{
+ 	unsigned int i;
+ 
+-	hsan_napt_test_read_row(address, old);
+-	if (memcmp(old, empty, sizeof(old)))
+-		return -EBUSY;
+ 	for (i = 4; i > 0; i--)
+ 		writel(words[i - 1], address + sizeof(*words) * (i - 1));
++}
++
++static int hsan_napt_test_write_action(void __iomem *address, const u32 words[4])
++{
++	u32 actual[4];
++
++	if (!hsan_napt_test_row_empty(address))
++		return -EBUSY;
++	hsan_napt_test_write_row(address, words);
+ 	hsan_napt_test_read_row(address, actual);
+ 
+ 	/* The NHP SRAM's known live readback carries another bit 26. */
+@@ -1048,14 +1062,30 @@
+ 	int ret;
+ 
+ 	if (!test->napt_test_common_ready) {
+-		ret = hsan_napt_test_write_action(test->napt_pub + NAPT_TEST_L3IF_MAC +
+-						 16 * NAPT_TEST_L3IF_ID, l3if_mac);
+-		if (ret)
+-			return ret;
+-		ret = hsan_napt_test_write_action(test->napt_pub + NAPT_TEST_L3IF_POLICY +
+-						 16 * NAPT_TEST_L3IF_ID, l3if_policy);
+-		if (ret)
+-			return ret;
++		void __iomem *mac = test->napt_pub + NAPT_TEST_L3IF_MAC + 16 * NAPT_TEST_L3IF_ID;
++		void __iomem *policy = test->napt_pub + NAPT_TEST_L3IF_POLICY + 16 * NAPT_TEST_L3IF_ID;
++		u32 actual[4];
++
++		if (!hsan_napt_test_row_empty(mac) || !hsan_napt_test_row_empty(policy))
++			return -EBUSY;
++
++		/* Check the two rows independently before the MAC row becomes visible. */
++		hsan_napt_test_write_row(policy, l3if_policy);
++		hsan_napt_test_read_row(policy, actual);
++		if (memcmp(actual, l3if_policy, sizeof(actual)))
++			return -EIO;
++
++		hsan_napt_test_write_row(mac, l3if_mac);
++		hsan_napt_test_read_row(mac, actual);
++		if (memcmp(actual, l3if_mac, sizeof(actual)))
++			return -EIO;
++
++		/* Only policy word 2 can reflect the matching MAC word. */
++		hsan_napt_test_read_row(policy, actual);
++		if (actual[2] == l3if_mac[2])
++			actual[2] = l3if_policy[2];
++		if (memcmp(actual, l3if_policy, sizeof(actual)))
++			return -EIO;
+ 		test->napt_test_common_ready = true;
+ 	}
+ 	if (test->napt_test_nhp_ready & BIT(path))
+@@ -1237,6 +1267,7 @@
+ 	seq_printf(m, "napt_test_state=%s slot_valid=%u slot=0x%05x egress=%u result=%08x\n",
+ 		   names[test->napt_test_state], test->napt_test_slot_valid,
+ 		   test->napt_test_slot, test->napt_test_egress, test->napt_test_result);
++	seq_printf(m, "NAPT_TEST_LAST_ERRNO %d\n", test->napt_test_error);
+ 	for (i = 0; i < ARRAY_SIZE(regs); i++)
+ 		seq_printf(m, "NAPT_TEST_REG %03x %08x\n", regs[i],
+ 			   readl(test->napt + regs[i]));
+@@ -1347,6 +1378,8 @@
+ 		ret = hsan_stage1_set_ifc(test, false);
+ 	else
+ 		ret = -EINVAL;
++	if (str_has_prefix(line, "napt-"))
++		test->napt_test_error = ret;
+ 	mutex_unlock(&test->lock);
+ 	if (ret)
+ 		return ret;

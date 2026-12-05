@@ -1,0 +1,72 @@
+--- a/drivers/net/ethernet/hisilicon/hsan-pie.c
++++ b/drivers/net/ethernet/hisilicon/hsan-pie.c
+@@ -1045,8 +1045,6 @@
+ 	const u32 l3if_policy[] = {
+ 		0, BIT(19) | BIT(18) | BIT(12) | 1500, 0, 0,
+ 	};
+-	void __iomem *stat = test->napt + NAPT_TEST_STAT_BASE + 16 * NAPT_TEST_STAT_ID;
+-	unsigned int i;
+ 	int ret;
+ 
+ 	if (!test->napt_test_common_ready) {
+@@ -1058,8 +1056,6 @@
+ 						 16 * NAPT_TEST_L3IF_ID, l3if_policy);
+ 		if (ret)
+ 			return ret;
+-		for (i = 4; i > 0; i--)
+-			writel(0, stat + 4 * (i - 1));
+ 		test->napt_test_common_ready = true;
+ 	}
+ 	if (test->napt_test_nhp_ready & BIT(path))
+@@ -1098,7 +1094,8 @@
+ 		[4] = NAPT_TEST_SRC_IP,
+ 		[8] = NAPT_TEST_DST_IP,
+ 		[12] = (IPPROTO_UDP << 8) | 3,
+-		[13] = NAPT_TEST_STAT_ID,
++		/* No QoS action. This word selects a QoS row, which may name a counter. */
++		[13] = 0,
+ 	};
+ 	unsigned int i;
+ 	struct hsan_port *port;
+@@ -1195,6 +1192,32 @@
+ 	return ret;
+ }
+ 
++static void hsan_napt_test_show_pipeline(struct seq_file *m, struct hsan_stage1 *test)
++{
++	static const struct {
++		u16 reg;
++		const char *name;
++	} counters[] = {
++		{ 0x1000, "napt_out" },
++		{ 0x1004, "dn_drop" },
++		{ 0x1008, "up_drop" },
++		{ 0x1024, "option_drop" },
++		{ 0x102c, "flag_drop" },
++		{ 0x1038, "sip_chk_drop" },
++		{ 0x1040, "mtu_chk_drop" },
++	};
++	unsigned int i;
++
++	/*
++	 * The archived receive aggregate adds the L3 bank's input.
++	 * Report just the IFC component here and leave the L3 bank unmapped.
++	 */
++	seq_printf(m, "NAPT_PIPE ifc_to_napt=%u", readl(test->ifc + 0x1024));
++	for (i = 0; i < ARRAY_SIZE(counters); i++)
++		seq_printf(m, " %s=%u", counters[i].name, readl(test->napt + counters[i].reg));
++	seq_putc(m, '\n');
++}
++
+ static void hsan_napt_test_show(struct seq_file *m, struct hsan_stage1 *test)
+ {
+ 	static const char * const names[] = {
+@@ -1217,6 +1240,8 @@
+ 	for (i = 0; i < ARRAY_SIZE(regs); i++)
+ 		seq_printf(m, "NAPT_TEST_REG %03x %08x\n", regs[i],
+ 			   readl(test->napt + regs[i]));
++	hsan_napt_test_show_pipeline(m, test);
++	seq_printf(m, "NAPT_TEST_QOS id=0 stat_candidate=%u\n", NAPT_TEST_STAT_ID);
+ 	hsan_napt_test_read_row(test->napt + NAPT_TEST_STAT_BASE + 16 * NAPT_TEST_STAT_ID,
+ 			       words);
+ 	octets = ((u64)(words[2] & 0xff) << 32) | words[1];

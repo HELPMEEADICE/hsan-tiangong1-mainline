@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include "hsan-tiangong1-hbmb-stage6j-napt.dts"
+
+&pie {
+	reg = <0x12080000 0x10000>, <0x14400000 0x10000>,
+	      <0x14600000 0x1000>, <0x15200000 0x1000>,
+	      <0x15000000 0x1000>, <0x15100000 0x1000>,
+	      <0x16100000 0x61000>, <0x16400000 0x43000>,
+	      <0x15280000 0x1000>, <0x14480000 0x10000>,
+	      <0x16280000 0x41000>, <0x164d9000 0x4000>,
+	      <0x16201014 0x4>;
+	reg-names = "pie", "gemac", "mdio", "eqm", "datapath",
+		    "fam", "ifc", "opp", "eps", "gemac3", "napt", "napt-actions",
+		    "l3-napt-count";
+};

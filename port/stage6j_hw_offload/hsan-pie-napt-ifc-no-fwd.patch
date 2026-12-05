@@ -1,0 +1,87 @@
+--- a/drivers/net/ethernet/hisilicon/hsan-pie.c
++++ b/drivers/net/ethernet/hisilicon/hsan-pie.c
+@@ -808,6 +808,7 @@
+ #define STAGE1_IFC_INDEX	12
+ #define STAGE1_IFC_STAT_ID	127
+ #define STAGE1_IFC_STAT_VALID	BIT(20)
++#define STAGE1_IFC_FWD_NONE	0
+ #define STAGE1_IFC_CPU_TRAP	0x00100800
+ 
+ static const struct {
+@@ -842,6 +843,7 @@
+ 	struct hsan_pie *pie;
+ 	phys_addr_t flow_start;
+ 	enum hsan_stage1_ifc_state ifc_state;
++	u32 ifc_action_first;
+ 	bool napt_initialized;
+ 	bool napt_fault;
+ 	enum hsan_napt_test_state napt_test_state;
+@@ -898,7 +900,8 @@
+ 	return -EIO;
+ }
+ 
+-static int hsan_stage1_set_ifc(struct hsan_stage1 *test, bool install)
++static int hsan_stage1_set_ifc_action(struct hsan_stage1 *test, bool install,
++				      u32 first_word)
+ {
+ 	/* Exact untagged DMAC 02:00:00:06:08:01 from GEMAC2, label 4/prio 5. */
+ 	static const u32 match[] = {
+@@ -915,6 +918,10 @@
+ 
+ 	if (test->ifc_state == HSAN_STAGE1_IFC_UNCERTAIN)
+ 		return -EIO;
++	/* Retire the owned action across removals; compare another mode on a new boot. */
++	if (install && test->ifc_state != HSAN_STAGE1_IFC_PRISTINE &&
++	    first_word != test->ifc_action_first)
++		return -EBUSY;
+ 	if (install == (test->ifc_state == HSAN_STAGE1_IFC_ACTIVE))
+ 		return 0;
+ 	ret = readl_poll_timeout(test->ifc + IFC_CMD, cmd, !(cmd & TABLE_BUSY),
+@@ -932,19 +939,19 @@
+ 		writel(STAGE1_IFC_STAT_VALID, stat + 8);
+ 		writel(0, stat + 4);
+ 		writel(0, stat);
+-		hsan_ifc_write_lookup(action, STAGE1_IFC_CPU_TRAP,
+-				      STAGE1_IFC_STAT_ID << 13);
++		hsan_ifc_write_lookup(action, first_word, STAGE1_IFC_STAT_ID << 13);
+ 		/* Read the statistics line in the hardware's 128-bit order. */
+ 		readl(stat);
+ 		readl(stat + 4);
+ 		cmd = readl(stat + 8);
+ 		readl(stat + 12);
+ 		if (cmd != STAGE1_IFC_STAT_VALID ||
+-		    readl(action) != STAGE1_IFC_CPU_TRAP ||
++		    readl(action) != first_word ||
+ 		    readl(action + 4) != STAGE1_IFC_STAT_ID << 13) {
+ 			test->ifc_state = HSAN_STAGE1_IFC_UNCERTAIN;
+ 			return -EIO;
+ 		}
++		test->ifc_action_first = first_word;
+ 	}
+ 
+ 	ret = hsan_ifc_write_key(test->ifc, STAGE1_IFC_INDEX, install ? match : empty);
+@@ -952,8 +959,13 @@
+ 		test->ifc_state = HSAN_STAGE1_IFC_UNCERTAIN;
+ 	else
+ 		test->ifc_state = install ? HSAN_STAGE1_IFC_ACTIVE : HSAN_STAGE1_IFC_REMOVED;
+-	/* Retain the CPU trap and counter for in-flight packets and post-remove sampling. */
++	/* Retain the action and counter for in-flight packets and post-remove sampling. */
+ 	return ret;
++}
++
++static int hsan_stage1_set_ifc(struct hsan_stage1 *test, bool install)
++{
++	return hsan_stage1_set_ifc_action(test, install, STAGE1_IFC_CPU_TRAP);
+ }
+ 
+ /* Stage 6j one-flow IPv4 NAPT experiment. Caller holds test->lock. */
+@@ -1376,6 +1388,9 @@
+ 		ret = hsan_stage1_set_ifc(test, true);
+ 	else if (sysfs_streq(line, "ifc-remove"))
+ 		ret = hsan_stage1_set_ifc(test, false);
++	else if (sysfs_streq(line, "ifc-install-no-fwd"))
++		ret = test->napt_test_state == HSAN_NAPT_TEST_ACTIVE ?
++		      hsan_stage1_set_ifc_action(test, true, STAGE1_IFC_FWD_NONE) : -EAGAIN;
+ 	else
+ 		ret = -EINVAL;
+ 	if (str_has_prefix(line, "napt-"))

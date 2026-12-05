@@ -1,0 +1,68 @@
+--- a/drivers/net/ethernet/hisilicon/hsan-pie.c
++++ b/drivers/net/ethernet/hisilicon/hsan-pie.c
+@@ -915,6 +915,7 @@
+ 	bool napt_test_slot_valid;
+ 	u8 napt_test_l3if_ready;
+ 	bool napt_lookup_initialized;
++	bool napt_direct_stat;
+ };
+ 
+ static int hsan_stage1_init_napt(struct hsan_stage1 *test)
+@@ -1314,6 +1315,26 @@
+ 	return -EIO;
+ }
+ 
++/* Reserve the empty candidate row before publishing a direct stat reference. */
++static int hsan_napt_test_enable_direct_stat(struct hsan_stage1 *test)
++{
++	void __iomem *row = test->napt + NAPT_TEST_STAT_BASE + 16 * NAPT_TEST_STAT_ID;
++
++	lockdep_assert_held(&test->lock);
++	if (!test->napt_pub)
++		return -EOPNOTSUPP;
++	if (test->napt_fault)
++		return -EIO;
++	if (!test->napt_initialized)
++		return -EAGAIN;
++	if (test->napt_test_state != HSAN_NAPT_TEST_PRISTINE)
++		return -EBUSY;
++	if (!hsan_napt_test_row_empty(row))
++		return -EBUSY;
++	test->napt_direct_stat = true;
++	return 0;
++}
++
+ static int hsan_napt_test_insert(struct hsan_stage1 *test, unsigned int path)
+ {
+ 	const u8 egress = hsan_napt_test_egress[path].port;
+@@ -1331,8 +1352,10 @@
+ 		[4] = NAPT_TEST_SRC_IP,
+ 		[8] = NAPT_TEST_DST_IP,
+ 		[12] = (IPPROTO_UDP << 8) | 3,
+-		/* No QoS action. This word selects a QoS row, which may name a counter. */
++		/* No QoS action. The direct selector is independent of the QoS ID. */
+ 		[13] = 0,
++		/* hi_lsw_pfe:sub_6AE4(), .text+0x6c50: stat index and enable. */
++		[17] = dnat && test->napt_direct_stat ? BIT(8) | NAPT_TEST_STAT_ID : 0,
+ 	};
+ 	unsigned int i;
+ 	struct hsan_port *port;
+@@ -1540,7 +1563,8 @@
+ 			   readl(test->napt + regs[i]));
+ 	hsan_napt_test_show_pipeline(m, test);
+ 	hsan_napt_test_show_ingress(m, test);
+-	seq_printf(m, "NAPT_TEST_QOS id=0 stat_candidate=%u\n", NAPT_TEST_STAT_ID);
++	seq_printf(m, "NAPT_TEST_QOS id=0 stat_candidate=%u direct=%u\n",
++		   NAPT_TEST_STAT_ID, test->napt_direct_stat);
+ 	hsan_napt_test_read_row(test->napt + NAPT_TEST_STAT_BASE + 16 * NAPT_TEST_STAT_ID,
+ 			       words);
+ 	octets = ((u64)(words[2] & 0xff) << 32) | words[1];
+@@ -1676,6 +1700,8 @@
+ 		ret = hsan_napt_test_engine_init(test);
+ 	else if (sysfs_streq(line, "napt-lookup-init"))
+ 		ret = hsan_napt_test_lookup_init(test);
++	else if (sysfs_streq(line, "napt-direct-stat"))
++		ret = hsan_napt_test_enable_direct_stat(test);
+ 	else if (sysfs_streq(line, "napt-install"))
+ 		ret = hsan_napt_test_insert(test, 0);
+ 	else if (sysfs_streq(line, "napt-install-cpu"))

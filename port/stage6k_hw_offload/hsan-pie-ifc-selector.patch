@@ -1,0 +1,118 @@
+--- a/drivers/net/ethernet/hisilicon/hsan-pie.c
++++ b/drivers/net/ethernet/hisilicon/hsan-pie.c
+@@ -867,6 +867,9 @@
+ #define STAGE1_IFC_INDEX	12
+ #define STAGE1_IFC_STAT_ID	127
+ #define STAGE1_IFC_STAT_VALID	BIT(20)
++#define STAGE1_IFC_SELECTOR	0x118
++#define STAGE1_IFC_SELECTOR_MAINLINE	1
++#define STAGE1_IFC_SELECTOR_STOCK	0
+ #define STAGE1_IFC_FWD_NONE	0
+ /* hi_pfe_ifc_init() selects opcode 7 for l4t and ip_frame rules. */
+ #define STAGE1_IFC_FWD_IP	(7 << 10)
+@@ -931,6 +934,9 @@
+ 	enum hsan_stage1_ifc_state ifc_state;
+ 	u32 ifc_action_first;
+ 	u32 ifc_action_third;
++	u32 ifc_selector_saved;
++	bool ifc_selector_active;
++	bool ifc_selector_uncertain;
+ 	bool napt_initialized;
+ 	bool napt_fault;
+ 	enum hsan_napt_test_state napt_test_state;
+@@ -993,6 +999,50 @@
+ 	return -EIO;
+ }
+ 
++/* hi_pfe_ifc_init() (.text+0xdb4) selects zero after publishing stock defaults. */
++static int hsan_stage1_set_ifc_selector(struct hsan_stage1 *test, bool stock)
++{
++	void __iomem *selector = test->ifc + STAGE1_IFC_SELECTOR;
++	u32 value, expected;
++	int ret;
++
++	lockdep_assert_held(&test->lock);
++	if (stock && test->ifc_selector_uncertain)
++		return -EIO;
++	if (!stock && !test->ifc_selector_active && !test->ifc_selector_uncertain)
++		return 0;
++	if (stock && (test->ifc_state != HSAN_STAGE1_IFC_ACTIVE ||
++		      test->ifc_action_first != STAGE1_IFC_FWD_IP ||
++		      test->napt_test_state != HSAN_NAPT_TEST_ACTIVE))
++		return -EAGAIN;
++
++	ret = readl_poll_timeout(test->ifc + IFC_CMD, value, !(value & TABLE_BUSY), 1, 1000);
++	if (ret)
++		return ret;
++	if (stock && !test->ifc_selector_active) {
++		if (readl(test->ifc + STAGE1_IFC_ACTION) != STAGE1_IFC_CPU_TRAP ||
++		    readl(test->ifc + STAGE1_IFC_ACTION + 32) != 0x0c101000)
++			return -EIO;
++		value = readl(selector);
++		if (value != STAGE1_IFC_SELECTOR_MAINLINE)
++			return -EIO;
++		test->ifc_selector_saved = value;
++	}
++
++	expected = stock ? STAGE1_IFC_SELECTOR_STOCK : test->ifc_selector_saved;
++	writel(expected, selector);
++	if (readl(selector) == expected) {
++		test->ifc_selector_active = stock;
++		test->ifc_selector_uncertain = false;
++		return 0;
++	}
++
++	writel(test->ifc_selector_saved, selector);
++	test->ifc_selector_uncertain = readl(selector) != test->ifc_selector_saved;
++	test->ifc_selector_active = test->ifc_selector_uncertain;
++	return !stock && !test->ifc_selector_uncertain ? 0 : -EIO;
++}
++
+ static int hsan_stage1_set_ifc_action(struct hsan_stage1 *test, bool install,
+ 				      u32 first_word, unsigned int fwd_priority)
+ {
+@@ -1011,6 +1061,11 @@
+ 	int ret;
+ 
+ 	lockdep_assert_held(&test->lock);
++	if (!install) {
++		ret = hsan_stage1_set_ifc_selector(test, false);
++		if (ret)
++			return ret;
++	}
+ 	if (test->ifc_state == HSAN_STAGE1_IFC_UNCERTAIN)
+ 		return -EIO;
+ 	/* Retire the owned action across removals; compare another mode on a new boot. */
+@@ -1565,6 +1620,8 @@
+ 	if (!test->napt_pub)
+ 		return -EOPNOTSUPP;
+ 	ifc_ret = hsan_stage1_set_ifc(test, false);
++	if (test->ifc_selector_active || test->ifc_selector_uncertain)
++		return ifc_ret ?: -EIO;
+ 	if (test->napt_test_state == HSAN_NAPT_TEST_UNCERTAIN)
+ 		return -EIO;
+ 	if (!test->napt_test_slot_valid)
+@@ -1824,8 +1881,11 @@
+ 		seq_printf(m, "NAPT+%03x %08x\n", hsan_stage1_napt_base[i].reg,
+ 			   readl(test->napt + hsan_stage1_napt_base[i].reg));
+ 	seq_printf(m, "ifc_state=%s IFC+118=%08x IFC+120=%08x\n",
+-		   state[test->ifc_state], readl(test->ifc + 0x118),
++		   state[test->ifc_state], readl(test->ifc + STAGE1_IFC_SELECTOR),
+ 		   readl(test->ifc + IFC_CMD));
++	seq_printf(m, "NAPT_IFC_SELECTOR active=%u uncertain=%u saved=%08x\n",
++		   test->ifc_selector_active, test->ifc_selector_uncertain,
++		   test->ifc_selector_saved);
+ 	for (i = 0; i < ARRAY_SIZE(ifc_indices); i++) {
+ 		index = ifc_indices[i];
+ 		seq_printf(m, "IFC_ACTION %u", index);
+@@ -1925,6 +1985,10 @@
+ 		ret = hsan_stage1_set_ifc(test, true);
+ 	else if (sysfs_streq(line, "ifc-remove"))
+ 		ret = hsan_stage1_set_ifc(test, false);
++	else if (sysfs_streq(line, "ifc-selector-stock"))
++		ret = hsan_stage1_set_ifc_selector(test, true);
++	else if (sysfs_streq(line, "ifc-selector-restore"))
++		ret = hsan_stage1_set_ifc_selector(test, false);
+ 	else if (sysfs_streq(line, "ifc-install-no-fwd"))
+ 		ret = test->napt_test_state == HSAN_NAPT_TEST_ACTIVE ?
+ 		      hsan_stage1_set_ifc_action(test, true, STAGE1_IFC_FWD_NONE, 0) : -EAGAIN;

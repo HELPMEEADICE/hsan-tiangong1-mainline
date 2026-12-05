@@ -1,0 +1,127 @@
+--- a/drivers/net/ethernet/hisilicon/hsan-pie.c
++++ b/drivers/net/ethernet/hisilicon/hsan-pie.c
+@@ -850,6 +850,7 @@
+ 	u32 napt_test_slot;
+ 	u8 napt_test_egress;
+ 	u8 napt_test_nhp_ready;
++	u8 napt_engine_init_completed;
+ 	bool napt_test_slot_valid;
+ 	bool napt_test_common_ready;
+ };
+@@ -859,10 +860,11 @@
+ 	void __iomem *flow;
+ 	unsigned int i;
+ 
++	if (test->napt_fault)
++		return -EIO;
+ 	if (test->napt_initialized)
+ 		return 0;
+-	if (test->napt_fault ||
+-	    readl(test->napt + STAGE1_NAPT_CFG) != STAGE1_NAPT_MAINLINE_CFG)
++	if (readl(test->napt + STAGE1_NAPT_CFG) != STAGE1_NAPT_MAINLINE_CFG)
+ 		return -EIO;
+ 	for (i = 0; i < ARRAY_SIZE(hsan_stage1_napt_base); i++)
+ 		if (readl(test->napt + hsan_stage1_napt_base[i].reg))
+@@ -957,6 +959,8 @@
+ }
+ 
+ /* Stage 6j one-flow IPv4 NAPT experiment. Caller holds test->lock. */
++#define NAPT_TEST_ENGINE_CMD	0x060
++#define NAPT_TEST_ENGINE_BUSY	BIT(0)
+ #define NAPT_TEST_CMD_INSERT	0x08c
+ #define NAPT_TEST_INSERT_BUSY	BIT(24)
+ #define NAPT_TEST_INSERT_OK	BIT(21)
+@@ -1109,6 +1113,64 @@
+ 		return ret;
+ 	return readl_poll_timeout(test->napt + NAPT_TEST_CMD_ERASE, value,
+ 				  !(value & NAPT_TEST_ERASE_BUSY), 1, 1000);
++}
++
++/* Archived hi_pfe_napt_init() issues these commands after BAR and size setup. */
++static const u32 hsan_napt_engine_commands[] = { 0x00080001, 0x000c0001 };
++
++static int hsan_napt_test_engine_init(struct hsan_stage1 *test)
++{
++	void __iomem *command = test->napt + NAPT_TEST_ENGINE_CMD;
++	unsigned int i;
++	u32 value;
++	int ret;
++
++	lockdep_assert_held(&test->lock);
++
++	if (!test->napt_pub)
++		return -EOPNOTSUPP;
++	if (test->napt_fault)
++		return -EIO;
++	if (!test->napt_initialized)
++		return -EAGAIN;
++	if (test->napt_test_state != HSAN_NAPT_TEST_PRISTINE ||
++	    test->ifc_state != HSAN_STAGE1_IFC_PRISTINE)
++		return -EBUSY;
++	if (test->napt_engine_init_completed == ARRAY_SIZE(hsan_napt_engine_commands))
++		return 0;
++
++	ret = -EIO;
++	if (readl(test->napt + STAGE1_NAPT_CFG) != STAGE1_NAPT_STOCK_CFG)
++		goto fault;
++	for (i = 0; i < ARRAY_SIZE(hsan_stage1_napt_base); i++)
++		if (readl(test->napt + hsan_stage1_napt_base[i].reg) !=
++		    test->flow_start + hsan_stage1_napt_base[i].offset)
++			goto fault;
++
++	ret = hsan_napt_test_wait_idle(test);
++	if (ret)
++		goto fault;
++	ret = readl_poll_timeout(test->ifc + IFC_CMD, value, !(value & TABLE_BUSY), 1, 1000);
++	if (ret)
++		goto fault;
++	ret = readl_poll_timeout(command, value, !(value & NAPT_TEST_ENGINE_BUSY), 1, 1000);
++	if (ret)
++		goto fault;
++
++	for (i = 0; i < ARRAY_SIZE(hsan_napt_engine_commands); i++) {
++		writel(hsan_napt_engine_commands[i], command);
++		ret = readl_poll_timeout(command, value, !(value & NAPT_TEST_ENGINE_BUSY),
++					 1, 200000);
++		if (ret)
++			goto fault;
++		test->napt_engine_init_completed++;
++	}
++	return 0;
++
++fault:
++	test->napt_fault = true;
++	test->napt_test_state = HSAN_NAPT_TEST_UNCERTAIN;
++	return ret;
+ }
+ 
+ static int hsan_napt_test_insert(struct hsan_stage1 *test, unsigned int path)
+@@ -1134,7 +1196,9 @@
+ 
+ 	if (!test->napt_pub)
+ 		return -EOPNOTSUPP;
+-	if (!test->napt_initialized || test->napt_fault)
++	if (test->napt_fault)
++		return -EIO;
++	if (!test->napt_initialized)
+ 		return -EAGAIN;
+ 	if (test->ifc_state == HSAN_STAGE1_IFC_UNCERTAIN ||
+ 	    test->napt_test_state == HSAN_NAPT_TEST_UNCERTAIN)
+@@ -1268,6 +1332,8 @@
+ 		   names[test->napt_test_state], test->napt_test_slot_valid,
+ 		   test->napt_test_slot, test->napt_test_egress, test->napt_test_result);
+ 	seq_printf(m, "NAPT_TEST_LAST_ERRNO %d\n", test->napt_test_error);
++	seq_printf(m, "NAPT_TEST_ENGINE_INIT completed=%u fault=%u\n",
++		   test->napt_engine_init_completed, test->napt_fault);
+ 	for (i = 0; i < ARRAY_SIZE(regs); i++)
+ 		seq_printf(m, "NAPT_TEST_REG %03x %08x\n", regs[i],
+ 			   readl(test->napt + regs[i]));
+@@ -1364,6 +1430,8 @@
+ 	mutex_lock(&test->lock);
+ 	if (sysfs_streq(line, "napt-init"))
+ 		ret = hsan_stage1_init_napt(test);
++	else if (sysfs_streq(line, "napt-engine-init"))
++		ret = hsan_napt_test_engine_init(test);
+ 	else if (sysfs_streq(line, "napt-install"))
+ 		ret = hsan_napt_test_insert(test, 0);
+ 	else if (sysfs_streq(line, "napt-install-cpu"))

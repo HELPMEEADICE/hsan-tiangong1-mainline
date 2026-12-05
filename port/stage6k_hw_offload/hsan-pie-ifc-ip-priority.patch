@@ -1,0 +1,127 @@
+--- a/drivers/net/ethernet/hisilicon/hsan-pie.c
++++ b/drivers/net/ethernet/hisilicon/hsan-pie.c
+@@ -838,10 +838,10 @@
+ 
+ /* Each v300 ingress lookup has two 128-bit halves. */
+ static void hsan_ifc_write_lookup(void __iomem *entry, u32 first_word,
+-				  u32 second_word)
++				  u32 second_word, u32 third_word)
+ {
+ 	writel(0, entry + 12);
+-	writel(0, entry + 8);
++	writel(third_word, entry + 8);
+ 	writel(second_word, entry + 4);
+ 	writel(first_word, entry);
+ 	writel(0, entry + 28);
+@@ -870,6 +870,8 @@
+ #define STAGE1_IFC_FWD_NONE	0
+ /* hi_pfe_ifc_init() selects opcode 7 for l4t and ip_frame rules. */
+ #define STAGE1_IFC_FWD_IP	(7 << 10)
++/* hi_lsw_pfe:sub_0() stores fwd_cmd_pri in action word 2 bits 31:30. */
++#define STAGE1_IFC_FWD_PRIORITY	GENMASK(31, 30)
+ #define STAGE1_IFC_CPU_TRAP	0x00100800
+ 
+ static const struct {
+@@ -910,6 +912,7 @@
+ 	phys_addr_t flow_start;
+ 	enum hsan_stage1_ifc_state ifc_state;
+ 	u32 ifc_action_first;
++	u32 ifc_action_third;
+ 	bool napt_initialized;
+ 	bool napt_fault;
+ 	enum hsan_napt_test_state napt_test_state;
+@@ -971,7 +974,7 @@
+ }
+ 
+ static int hsan_stage1_set_ifc_action(struct hsan_stage1 *test, bool install,
+-				      u32 first_word)
++				      u32 first_word, unsigned int fwd_priority)
+ {
+ 	/* Exact untagged DMAC 02:00:00:06:08:01 from GEMAC2, label 4/prio 5. */
+ 	static const u32 match[] = {
+@@ -982,6 +985,7 @@
+ 	static const u32 reset_action[] = { 0, 0, 0x40000000, 0, 0, 0, 0, 0 };
+ 	void __iomem *action = test->ifc + STAGE1_IFC_ACTION + 32 * STAGE1_IFC_INDEX;
+ 	void __iomem *stat = test->ifc + STAGE1_IFC_STATS + 16 * STAGE1_IFC_STAT_ID;
++	const u32 third_word = FIELD_PREP(STAGE1_IFC_FWD_PRIORITY, fwd_priority);
+ 	unsigned int i;
+ 	u32 old_stat[4], cmd;
+ 	int ret;
+@@ -991,7 +995,7 @@
+ 		return -EIO;
+ 	/* Retire the owned action across removals; compare another mode on a new boot. */
+ 	if (install && test->ifc_state != HSAN_STAGE1_IFC_PRISTINE &&
+-	    first_word != test->ifc_action_first)
++	    (first_word != test->ifc_action_first || third_word != test->ifc_action_third))
+ 		return -EBUSY;
+ 	if (install == (test->ifc_state == HSAN_STAGE1_IFC_ACTIVE))
+ 		return 0;
+@@ -1014,7 +1018,7 @@
+ 		writel(STAGE1_IFC_STAT_VALID, stat + 8);
+ 		writel(0, stat + 4);
+ 		writel(0, stat);
+-		hsan_ifc_write_lookup(action, first_word, STAGE1_IFC_STAT_ID << 13);
++		hsan_ifc_write_lookup(action, first_word, STAGE1_IFC_STAT_ID << 13, third_word);
+ 		/* Read the statistics line in the hardware's 128-bit order. */
+ 		readl(stat);
+ 		readl(stat + 4);
+@@ -1022,9 +1026,11 @@
+ 		readl(stat + 12);
+ 		if (cmd != STAGE1_IFC_STAT_VALID ||
+ 		    readl(action) != first_word ||
+-		    readl(action + 4) != STAGE1_IFC_STAT_ID << 13)
++		    readl(action + 4) != STAGE1_IFC_STAT_ID << 13 ||
++		    readl(action + 8) != third_word)
+ 			goto restore_unpublished;
+ 		test->ifc_action_first = first_word;
++		test->ifc_action_third = third_word;
+ 	}
+ 
+ 	ret = hsan_ifc_write_key(test->ifc, STAGE1_IFC_INDEX, install ? match : empty);
+@@ -1061,7 +1067,15 @@
+ 
+ static int hsan_stage1_set_ifc(struct hsan_stage1 *test, bool install)
+ {
+-	return hsan_stage1_set_ifc_action(test, install, STAGE1_IFC_CPU_TRAP);
++	return hsan_stage1_set_ifc_action(test, install, STAGE1_IFC_CPU_TRAP, 0);
++}
++
++static int hsan_stage1_set_ip_ifc(struct hsan_stage1 *test, unsigned int fwd_priority)
++{
++	if (test->napt_test_state != HSAN_NAPT_TEST_ACTIVE ||
++	    test->napt_test_egress != HBMB_LAN1)
++		return -EAGAIN;
++	return hsan_stage1_set_ifc_action(test, true, STAGE1_IFC_FWD_IP, fwd_priority);
+ }
+ 
+ /* Stage 6j one-flow IPv4 NAPT experiment. Caller holds test->lock. */
+@@ -1749,11 +1763,13 @@
+ 		ret = hsan_stage1_set_ifc(test, false);
+ 	else if (sysfs_streq(line, "ifc-install-no-fwd"))
+ 		ret = test->napt_test_state == HSAN_NAPT_TEST_ACTIVE ?
+-		      hsan_stage1_set_ifc_action(test, true, STAGE1_IFC_FWD_NONE) : -EAGAIN;
++		      hsan_stage1_set_ifc_action(test, true, STAGE1_IFC_FWD_NONE, 0) : -EAGAIN;
+ 	else if (sysfs_streq(line, "ifc-install-napt"))
+-		ret = test->napt_test_state == HSAN_NAPT_TEST_ACTIVE &&
+-		      test->napt_test_egress == HBMB_LAN1 ?
+-		      hsan_stage1_set_ifc_action(test, true, STAGE1_IFC_FWD_IP) : -EAGAIN;
++		ret = hsan_stage1_set_ip_ifc(test, 0);
++	else if (sysfs_streq(line, "ifc-install-napt-pri1"))
++		ret = hsan_stage1_set_ip_ifc(test, 1);
++	else if (sysfs_streq(line, "ifc-install-napt-pri3"))
++		ret = hsan_stage1_set_ip_ifc(test, 3);
+ 	else
+ 		ret = -EINVAL;
+ 	if (str_has_prefix(line, "napt-"))
+@@ -1915,9 +1931,9 @@
+ 		return dev_err_probe(dev, ret, "cannot program switch ingress entry one\n");
+ 
+ 	/* Mirror the two ingress entries into the OPP lookup SRAM. */
+-	hsan_ifc_write_lookup(ifc + 0x50000, 0x00100800, 0);
++	hsan_ifc_write_lookup(ifc + 0x50000, 0x00100800, 0, 0);
+ 	value = (port_mask << 16) | 0x1000;
+-	hsan_ifc_write_lookup(ifc + 0x50020, value, 0);
++	hsan_ifc_write_lookup(ifc + 0x50020, value, 0, 0);
+ 	if (readl(ifc + 0x50020) != value)
+ 		dev_warn(dev, "switch ingress lookup SRAM did not retain its value\n");
+ 	for_each_set_bit(port, &port_mask, 16)

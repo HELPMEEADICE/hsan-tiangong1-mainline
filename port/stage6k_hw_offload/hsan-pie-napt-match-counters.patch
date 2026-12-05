@@ -1,0 +1,32 @@
+--- a/drivers/net/ethernet/hisilicon/hsan-pie.c
++++ b/drivers/net/ethernet/hisilicon/hsan-pie.c
+@@ -1437,15 +1437,28 @@
+ 		{ 0x1000, "napt_out" },
+ 		{ 0x1004, "dn_drop" },
+ 		{ 0x1008, "up_drop" },
++		/* Directional matches in the original hi_pfe_dfx_dump_cnt(). */
++		{ 0x100c, "dn_tocpu" },
++		{ 0x1010, "up_tocpu" },
++		{ 0x1014, "dn_match" },
++		{ 0x1018, "up_match" },
++		{ 0x101c, "ctrl_tocpu" },
++		{ 0x1020, "option_tocpu" },
+ 		{ 0x1024, "option_drop" },
++		{ 0x1028, "flag_tocpu" },
+ 		{ 0x102c, "flag_drop" },
+ 		{ 0x1038, "sip_chk_drop" },
++		{ 0x103c, "sip_chk_tocpu" },
+ 		{ 0x1040, "mtu_chk_drop" },
++		{ 0x1044, "mtu_chk_tocpu" },
++		{ 0x1048, "ddr_xor_err" },
+ 	};
+ 	unsigned int i;
+ 
+ 	/* The archive sums the two ingress components. Keep both raw readings. */
+-	seq_printf(m, "NAPT_PIPE ifc_to_napt=%u", readl(test->ifc + 0x1024));
++	seq_printf(m, "NAPT_PIPE ifc_to_napt=%u ifc_in=%u ifc_tocpu=%u ifc_rt=%u",
++		   readl(test->ifc + 0x1024), readl(test->ifc + 0x1000),
++		   readl(test->ifc + 0x1014), readl(test->ifc + 0x1028));
+ 	for (i = 0; i < ARRAY_SIZE(counters); i++)
+ 		seq_printf(m, " %s=%u", counters[i].name, readl(test->napt + counters[i].reg));
+ 	seq_putc(m, '\n');

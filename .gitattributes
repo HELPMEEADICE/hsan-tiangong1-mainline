@@ -1,7 +1,19 @@
 * text=auto eol=lf
 # These files preserve the leading space on unified-diff context lines.
-port/stage6c_wifi/*.patch whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab
-port/stage6d_wifi/*.patch whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab
-port/stage6e_wifi/*.patch whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab
-port/stage6f_wifi/*.patch whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab
-port/stage6_hw_offload/*.patch whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab
+port/stage6c_wifi/*.patch whitespace=cr-at-eol,-blank-at-eol,-blank-at-eof,-space-before-tab
+port/stage6d_wifi/*.patch whitespace=cr-at-eol,-blank-at-eol,-blank-at-eof,-space-before-tab
+port/stage6e_wifi/*.patch whitespace=cr-at-eol,-blank-at-eol,-blank-at-eof,-space-before-tab
+port/stage6f_wifi/*.patch whitespace=cr-at-eol,-blank-at-eol,-blank-at-eof,-space-before-tab
+port/stage6_hw_offload/*.patch whitespace=cr-at-eol,-blank-at-eol,-blank-at-eof,-space-before-tab
+# Preserve byte-exact experimental snapshots and their SHA-256 manifests.
+port/stage6h_hw_offload/** -text whitespace=cr-at-eol
+port/stage6i_hw_offload/** -text whitespace=cr-at-eol
+port/stage6j_hw_offload/** -text whitespace=cr-at-eol
+port/stage6k_hw_offload/** -text whitespace=cr-at-eol
+port/stage6l_hw_offload/** -text whitespace=cr-at-eol
+port/stage6m_hw_offload/** -text whitespace=cr-at-eol
+port/stage6h_hw_offload/**/*.patch whitespace=cr-at-eol,-blank-at-eol,-blank-at-eof,-space-before-tab
+port/stage6j_hw_offload/*.patch whitespace=cr-at-eol,-blank-at-eol,-blank-at-eof,-space-before-tab
+port/stage6k_hw_offload/*.patch whitespace=cr-at-eol,-blank-at-eol,-blank-at-eof,-space-before-tab
+port/stage6l_hw_offload/woe/verify-woe-tx.py whitespace=cr-at-eol,-blank-at-eof
+port/stage6m_hw_offload/woe/verify-woe-tx.py whitespace=cr-at-eol,-blank-at-eof

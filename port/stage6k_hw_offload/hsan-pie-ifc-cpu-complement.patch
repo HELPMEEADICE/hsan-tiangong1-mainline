@@ -1,0 +1,195 @@
+--- a/drivers/net/ethernet/hisilicon/hsan-pie.c
++++ b/drivers/net/ethernet/hisilicon/hsan-pie.c
+@@ -865,6 +865,8 @@
+ #define STAGE1_IFC_ACTION	0x50000
+ #define STAGE1_IFC_STATS	0x60000
+ #define STAGE1_IFC_INDEX	12
++#define STAGE1_IFC_COMPLEMENT_FIRST	13
++#define STAGE1_IFC_COMPLEMENT_COUNT	3
+ #define STAGE1_IFC_STAT_ID	127
+ #define STAGE1_IFC_STAT_VALID	BIT(20)
+ #define STAGE1_IFC_SELECTOR	0x118
+@@ -942,6 +944,9 @@
+ 	bool ifc_selector_uncertain;
+ 	bool ifc_slot0_bypass;
+ 	bool ifc_slot0_uncertain;
++	bool ifc_cpu_complement_prepared;
++	bool ifc_cpu_complement_uncertain;
++	u8 ifc_cpu_complement_keys;
+ 	bool napt_initialized;
+ 	bool napt_fault;
+ 	enum hsan_napt_test_state napt_test_state;
+@@ -1014,7 +1019,8 @@
+ 	lockdep_assert_held(&test->lock);
+ 	if (stock && test->ifc_selector_uncertain)
+ 		return -EIO;
+-	if (stock && (test->ifc_slot0_bypass || test->ifc_slot0_uncertain))
++	if (stock && (test->ifc_slot0_bypass || test->ifc_slot0_uncertain ||
++		      test->ifc_cpu_complement_keys || test->ifc_cpu_complement_uncertain))
+ 		return -EBUSY;
+ 	if (!stock && !test->ifc_selector_active && !test->ifc_selector_uncertain)
+ 		return 0;
+@@ -1106,6 +1112,114 @@
+ 	return !bypass && !test->ifc_slot0_uncertain ? 0 : ret;
+ }
+ 
++/* These rules cover everything outside slot 12's exact untagged DMAC. */
++static const u32 hsan_ifc_cpu_complement_keys[STAGE1_IFC_COMPLEMENT_COUNT][7] = {
++	{ 0x00060801, 0, 0x00000001, (BIT(HBMB_LAN2) << 16) | BIT(10),
++	  0x00135800 | 13, 0x08000000, 0 }, /* Low DMAC word != 00:06:08:01 */
++	{ 0, 0x00000200, 0x00000100, (BIT(HBMB_LAN2) << 16) | BIT(12),
++	  0x00135800 | 14, 0x08000000, 0 }, /* High DMAC halfword != 02:00 */
++	{ 0, 0, 0x00490000, (BIT(HBMB_LAN2) << 16) | BIT(14),
++	  0x00135800 | 15, 0x08000000, 0 }, /* Tag type != untagged */
++};
++
++static int hsan_stage1_write_ifc_complement(struct hsan_stage1 *test, unsigned int index,
++					     const u32 key[7])
++{
++	u32 cmd;
++	int ret;
++
++	ret = readl_poll_timeout(test->ifc + IFC_CMD, cmd, !(cmd & TABLE_BUSY), 1, 1000);
++	if (ret)
++		return ret;
++	return hsan_ifc_write_key(test->ifc, STAGE1_IFC_COMPLEMENT_FIRST + index, key);
++}
++
++static int hsan_stage1_remove_cpu_complement(struct hsan_stage1 *test)
++{
++	static const u32 empty[7];
++	unsigned int i;
++	int ret;
++
++	lockdep_assert_held(&test->lock);
++	if (!test->ifc_cpu_complement_keys)
++		return test->ifc_cpu_complement_uncertain ? -EIO : 0;
++	ret = hsan_stage1_set_slot0_bypass(test, false);
++	if (ret)
++		return ret;
++	for (i = 0; i < STAGE1_IFC_COMPLEMENT_COUNT; i++) {
++		if (!(test->ifc_cpu_complement_keys & BIT(i)))
++			continue;
++		ret = hsan_stage1_write_ifc_complement(test, i, empty);
++		if (ret)
++			return ret;
++		test->ifc_cpu_complement_keys &= ~BIT(i);
++	}
++	return 0;
++}
++
++static int hsan_stage1_add_cpu_complement(struct hsan_stage1 *test)
++{
++	static const u32 reset_action[] = { 0, 0, 0x40000000, 0, 0, 0, 0, 0 };
++	static const u32 trap_action[] = { STAGE1_IFC_CPU_TRAP, 0, 0, 0, 0, 0, 0, 0 };
++	void __iomem *base = test->ifc + STAGE1_IFC_ACTION + 32 * STAGE1_IFC_COMPLEMENT_FIRST;
++	void __iomem *action;
++	unsigned int i, word;
++	int ret;
++
++	lockdep_assert_held(&test->lock);
++	if (test->ifc_state != HSAN_STAGE1_IFC_ACTIVE || test->ifc_action_first != STAGE1_IFC_FWD_IP)
++		return -EAGAIN;
++	if (test->ifc_slot0_bypass || test->ifc_slot0_uncertain ||
++	    test->ifc_selector_active || test->ifc_selector_uncertain ||
++	    test->ifc_cpu_complement_keys || test->ifc_cpu_complement_uncertain)
++		return -EBUSY;
++	for (i = 0; i < STAGE1_IFC_COMPLEMENT_COUNT; i++) {
++		const u32 *old = test->ifc_cpu_complement_prepared ? trap_action : reset_action;
++
++		action = base + 32 * i;
++		for (word = 0; word < ARRAY_SIZE(reset_action); word++) {
++			if (readl(action + 4 * word) != old[word])
++				return -EBUSY;
++		}
++	}
++	if (!test->ifc_cpu_complement_prepared) {
++		for (i = 0; i < STAGE1_IFC_COMPLEMENT_COUNT; i++) {
++			action = base + 32 * i;
++			hsan_ifc_write_lookup(action, STAGE1_IFC_CPU_TRAP, 0, 0);
++			for (word = 0; word < ARRAY_SIZE(trap_action); word++) {
++				if (readl(action + 4 * word) != trap_action[word])
++					goto restore_actions;
++			}
++		}
++		test->ifc_cpu_complement_prepared = true;
++	}
++	for (i = 0; i < STAGE1_IFC_COMPLEMENT_COUNT; i++) {
++		test->ifc_cpu_complement_keys |= BIT(i);
++		ret = hsan_stage1_write_ifc_complement(test, i, hsan_ifc_cpu_complement_keys[i]);
++		if (ret)
++			goto remove_keys;
++	}
++	ret = hsan_stage1_set_slot0_bypass(test, true);
++	if (!ret)
++		return 0;
++
++remove_keys:
++	hsan_stage1_remove_cpu_complement(test);
++	return ret;
++
++restore_actions:
++	/* No auxiliary key was published. Restore both action SRAM halves. */
++	for (i = 0; i < STAGE1_IFC_COMPLEMENT_COUNT; i++) {
++		action = base + 32 * i;
++		hsan_ifc_write_lookup(action, 0, 0, BIT(30));
++		for (word = 0; word < ARRAY_SIZE(reset_action); word++) {
++			if (readl(action + 4 * word) != reset_action[word])
++				test->ifc_cpu_complement_uncertain = true;
++		}
++	}
++	return -EIO;
++}
++
+ static int hsan_stage1_set_ifc_action(struct hsan_stage1 *test, bool install,
+ 				      u32 first_word, unsigned int fwd_priority)
+ {
+@@ -1126,6 +1240,9 @@
+ 	lockdep_assert_held(&test->lock);
+ 	if (!install) {
+ 		ret = hsan_stage1_set_slot0_bypass(test, false);
++		if (ret)
++			return ret;
++		ret = hsan_stage1_remove_cpu_complement(test);
+ 		if (ret)
+ 			return ret;
+ 		ret = hsan_stage1_set_ifc_selector(test, false);
+@@ -1697,7 +1814,8 @@
+ 	} else {
+ 		ifc_ret = hsan_stage1_set_ifc(test, false);
+ 		if (test->ifc_selector_active || test->ifc_selector_uncertain ||
+-		    test->ifc_slot0_bypass || test->ifc_slot0_uncertain)
++		    test->ifc_slot0_bypass || test->ifc_slot0_uncertain ||
++		    test->ifc_cpu_complement_keys || test->ifc_cpu_complement_uncertain)
+ 			return ifc_ret ?: -EIO;
+ 	}
+ 	if (test->napt_test_state == HSAN_NAPT_TEST_UNCERTAIN)
+@@ -1942,7 +2060,7 @@
+ 		[HSAN_STAGE1_IFC_REMOVED] = "removed",
+ 		[HSAN_STAGE1_IFC_UNCERTAIN] = "uncertain",
+ 	};
+-	static const unsigned int ifc_indices[] = { 0, 1, STAGE1_IFC_INDEX };
++	static const unsigned int ifc_indices[] = { 0, 1, STAGE1_IFC_INDEX, 13, 14, 15 };
+ 	struct hsan_stage1 *test = m->private;
+ 	void __iomem *stat = test->ifc + STAGE1_IFC_STATS + 16 * STAGE1_IFC_STAT_ID;
+ 	struct hsan_port *gemac3 = test->pie->ports[1];
+@@ -1967,6 +2085,8 @@
+ 	seq_printf(m, "NAPT_IFC_SLOT0 bypass=%u uncertain=%u completion=%08x staging_144=%08x\n",
+ 		   test->ifc_slot0_bypass, test->ifc_slot0_uncertain,
+ 		   test->ifc_slot0_completion, test->ifc_slot0_staging);
++	seq_printf(m, "NAPT_IFC_CPU_COMPLEMENT keys=%02x uncertain=%u\n",
++		   test->ifc_cpu_complement_keys, test->ifc_cpu_complement_uncertain);
+ 	for (i = 0; i < ARRAY_SIZE(ifc_indices); i++) {
+ 		index = ifc_indices[i];
+ 		seq_printf(m, "IFC_ACTION %u", index);
+@@ -2076,6 +2196,10 @@
+ 		ret = hsan_stage1_set_slot0_bypass(test, true);
+ 	else if (sysfs_streq(line, "ifc-slot0-restore"))
+ 		ret = hsan_stage1_set_slot0_bypass(test, false);
++	else if (sysfs_streq(line, "ifc-complement-enable"))
++		ret = hsan_stage1_add_cpu_complement(test);
++	else if (sysfs_streq(line, "ifc-complement-restore"))
++		ret = hsan_stage1_remove_cpu_complement(test);
+ 	else if (sysfs_streq(line, "ifc-install-no-fwd"))
+ 		ret = test->napt_test_state == HSAN_NAPT_TEST_ACTIVE ?
+ 		      hsan_stage1_set_ifc_action(test, true, STAGE1_IFC_FWD_NONE, 0) : -EAGAIN;

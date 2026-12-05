@@ -1,0 +1,8 @@
+config HSAN_TG1_WIFI
+	tristate "HiSilicon Tiangong1 on-chip WLAN"
+	depends on ARCH_HSAN && OF && CFG80211
+	select CRYPTO_LIB_SHA256
+	select CRYPTO_LIB_UTILS
+	select FW_LOADER
+	help
+	  Support the Tiangong1 wireless firmware and host transport.

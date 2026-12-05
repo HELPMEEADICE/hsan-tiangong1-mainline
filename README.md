@@ -18,6 +18,9 @@ Stage 6f 在 5 GHz HE80 加入 STA 能力同步、RX A-MPDU、NAPI/GRO 和原生
 
 Stage 6g 在原厂 5.10 纯 RAM 环境验证了 5 GHz HE80 ↔ 千兆 LAN 双向 IFC 硬件转发，实测 174.211 / 307.370 Mb/s。主线 6.18.65 的可选 WID 2007 诊断将 5 GHz CPU 模式下行从 12.274 Mb/s 提高到 247.452–279.620 Mb/s。主线硬件卸载推进到 IFC 只读预检。
 
+Stage 6h–6m 推进主线静态 NAPT／IFC／WOE 转发：5 GHz HE80 双向各 100 MiB 的一次实测为上行 97.296、下行 491.587 Mb/s，双向 SHA-256 一致。标准 nftables 动态硬件卸载尚未完成实机验收。
+
+- [Stage 6h–6m 硬件转发进展与限制](docs/stage6m-hw-offload.md)
 - [Stage 6g 原厂 WOE 对照、WID 2007 与主线 IFC 预检](docs/stage6g-hw-offload.md)
 - [Stage 6f 5 GHz 性能、ADDBA 对照与复测](docs/stage6f-wifi.md)
 - [Stage 6e 原生 MAC TX 根因、构建与双频验收](docs/stage6e-wifi.md)

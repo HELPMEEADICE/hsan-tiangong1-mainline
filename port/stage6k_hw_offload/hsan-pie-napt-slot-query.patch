@@ -1,0 +1,123 @@
+--- a/drivers/net/ethernet/hisilicon/hsan-pie.c
++++ b/drivers/net/ethernet/hisilicon/hsan-pie.c
+@@ -904,6 +904,14 @@
+ 	HSAN_NAPT_PA_UNCERTAIN,
+ };
+ 
++struct hsan_napt_slot_query {
++	u32 request;
++	u32 completion;
++	u32 age_raw;
++	int error;
++	bool age_valid;
++};
++
+ struct hsan_stage1 {
+ 	struct mutex lock;
+ 	void __iomem *ifc;
+@@ -927,6 +935,8 @@
+ 	u32 napt_test_result;
+ 	int napt_test_error;
+ 	u32 napt_test_slot;
++	u32 napt_test_erase_status;
++	struct hsan_napt_slot_query napt_test_query[2];
+ 	u8 napt_test_egress;
+ 	u8 napt_test_nhp_ready;
+ 	u8 napt_engine_init_completed;
+@@ -1100,6 +1110,7 @@
+ #define NAPT_TEST_INSERT_OK	BIT(21)
+ #define NAPT_TEST_RESULT	0x090
+ #define NAPT_TEST_CMD_ERASE	0x0d4
++#define NAPT_TEST_SLOT_AGE	0x0dc
+ #define NAPT_TEST_ERASE_BUSY	BIT(31)
+ #define NAPT_TEST_ERASE_WRITE	BIT(30)
+ #define NAPT_TEST_ERASE_ERROR	BIT(29)
+@@ -1517,6 +1528,8 @@
+ 		goto uncertain;
+ 	}
+ 	test->napt_test_slot = FIELD_GET(NAPT_TEST_SLOT, value);
++	test->napt_test_erase_status = 0;
++	memset(test->napt_test_query, 0, sizeof(test->napt_test_query));
+ 	test->napt_test_slot_valid = true;
+ 	test->napt_test_state = HSAN_NAPT_TEST_ACTIVE;
+ 	return 0;
+@@ -1552,6 +1565,7 @@
+ 	       test->napt + NAPT_TEST_CMD_ERASE);
+ 	ret = readl_poll_timeout(test->napt + NAPT_TEST_CMD_ERASE, value,
+ 				 !(value & NAPT_TEST_ERASE_BUSY), 1, 10000);
++	test->napt_test_erase_status = value;
+ 	if (ret)
+ 		goto uncertain;
+ 	if (value & NAPT_TEST_ERASE_ERROR) {
+@@ -1564,6 +1578,45 @@
+ 
+ uncertain:
+ 	test->napt_test_state = HSAN_NAPT_TEST_UNCERTAIN;
++	return ret;
++}
++
++/* Original sub_7480(): bit 31 starts an age query; bit 30 stays clear. */
++static int hsan_napt_test_query_slot(struct hsan_stage1 *test)
++{
++	const bool removed = test->napt_test_state == HSAN_NAPT_TEST_REMOVED;
++	struct hsan_napt_slot_query *query = &test->napt_test_query[removed];
++	u32 value;
++	int ret;
++
++	lockdep_assert_held(&test->lock);
++	if (!test->napt_pub)
++		return -EOPNOTSUPP;
++	if (test->napt_fault || test->napt_test_state == HSAN_NAPT_TEST_UNCERTAIN)
++		return -EIO;
++	if (!test->napt_initialized || !(test->napt_test_result & NAPT_TEST_INSERT_OK) ||
++	    (!test->napt_test_slot_valid && !removed))
++		return -EAGAIN;
++	ret = hsan_napt_test_wait_idle(test);
++	if (ret)
++		return ret;
++
++	memset(query, 0, sizeof(*query));
++	query->request = NAPT_TEST_ERASE_BUSY | (test->napt_test_slot & NAPT_TEST_SLOT);
++	writel(query->request, test->napt + NAPT_TEST_CMD_ERASE);
++	ret = readl_poll_timeout(test->napt + NAPT_TEST_CMD_ERASE, value,
++				 !(value & NAPT_TEST_ERASE_BUSY), 1, 10000);
++	query->completion = value;
++	if (ret) {
++		test->napt_fault = true;
++		test->napt_test_state = HSAN_NAPT_TEST_UNCERTAIN;
++	} else if (value & NAPT_TEST_ERASE_ERROR) {
++		ret = -EIO;
++	} else {
++		query->age_raw = readl(test->napt + NAPT_TEST_SLOT_AGE);
++		query->age_valid = true;
++	}
++	query->error = ret;
+ 	return ret;
+ }
+ 
+@@ -1675,6 +1728,16 @@
+ 	seq_printf(m, "NAPT_TEST_ENGINE_INIT completed=%u fault=%u\n",
+ 		   test->napt_engine_init_completed, test->napt_fault);
+ 	seq_printf(m, "NAPT_TEST_LOOKUP_INIT complete=%u\n", test->napt_lookup_initialized);
++	seq_printf(m, "NAPT_SLOT_LAST_ERASE completion=%08x\n", test->napt_test_erase_status);
++	for (i = 0; i < ARRAY_SIZE(test->napt_test_query); i++) {
++		const struct hsan_napt_slot_query *query = &test->napt_test_query[i];
++
++		if (!query->request)
++			continue;
++		seq_printf(m, "NAPT_SLOT_QUERY phase=%s request=%08x completion=%08x age_raw=%08x age_code=%u age_valid=%u errno=%d\n",
++			   i ? "removed" : "active", query->request, query->completion,
++			   query->age_raw, query->age_raw & 7, query->age_valid, query->error);
++	}
+ 	for (i = 0; i < ARRAY_SIZE(regs); i++)
+ 		seq_printf(m, "NAPT_TEST_REG %03x %08x\n", regs[i],
+ 			   readl(test->napt + regs[i]));
+@@ -1831,6 +1894,8 @@
+ 		ret = hsan_napt_test_insert(test, 2);
+ 	else if (sysfs_streq(line, "napt-remove"))
+ 		ret = hsan_napt_test_remove(test);
++	else if (sysfs_streq(line, "napt-query-slot"))
++		ret = hsan_napt_test_query_slot(test);
+ 	else if (sysfs_streq(line, "ifc-install"))
+ 		ret = hsan_stage1_set_ifc(test, true);
+ 	else if (sysfs_streq(line, "ifc-remove"))

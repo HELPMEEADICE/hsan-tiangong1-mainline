@@ -1,0 +1,403 @@
+--- a/drivers/net/ethernet/hisilicon/hsan-pie.c
++++ b/drivers/net/ethernet/hisilicon/hsan-pie.c
+@@ -5,6 +5,7 @@
+  */
+ #include <linux/bitfield.h>
+ #include <linux/clk.h>
++#include <linux/debugfs.h>
+ #include <linux/delay.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/etherdevice.h>
+@@ -14,13 +15,18 @@
+ #include <linux/io-64-nonatomic-lo-hi.h>
+ #include <linux/if_vlan.h>
+ #include <linux/iopoll.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/of_address.h>
+ #include <linux/of_mdio.h>
+ #include <linux/of_net.h>
+ #include <linux/platform_device.h>
+ #include <linux/reset.h>
++#include <linux/seq_file.h>
+ #include <linux/sizes.h>
++#include <linux/string.h>
++#include <linux/uaccess.h>
+ #include <linux/unaligned.h>
+ 
+ 
+@@ -108,6 +114,7 @@
+ 	struct hsan_port *ports[HBMB_PORTS];
+ 	void __iomem *pie;
+ 	void __iomem *mdio;
++	void __iomem *ifc;
+ 	struct hsan_pie_desc *tx_ring;
+ 	struct hsan_pie_desc *rx_ring;
+ 	dma_addr_t tx_dma;
+@@ -743,18 +750,16 @@
+ 	return 0;
+ }
+ 
+-static int hsan_ifc_write(void __iomem *ifc, unsigned int entry, u32 port_mask)
+-{
++static int hsan_ifc_write_key(void __iomem *ifc, unsigned int entry,
++			      const u32 key[7])
++{
++	static const u16 offsets[] = { 0x138, 0x13c, 0x140, 0x144, 0x148, 0x14c, 0x154 };
++	unsigned int i;
+ 	u32 value;
+ 	int ret;
+ 
+-	writel(0, ifc + 0x138);
+-	writel(0, ifc + 0x13c);
+-	writel(0, ifc + 0x140);
+-	writel(port_mask << 16, ifc + 0x144);
+-	writel(0x30800 | entry, ifc + 0x148);
+-	writel(0, ifc + 0x14c);
+-	writel(0, ifc + 0x154);
++	for (i = 0; i < ARRAY_SIZE(offsets); i++)
++		writel(key[i], ifc + offsets[i]);
+ 	value = readl(ifc + IFC_CMD);
+ 	writel((value & 0x3ffffe00) | TABLE_WRITE | entry, ifc + IFC_CMD);
+ 	ret = readl_poll_timeout(ifc + IFC_CMD, value, !(value & TABLE_BUSY),
+@@ -764,17 +769,304 @@
+ 	return value & TABLE_ERROR ? -EIO : 0;
+ }
+ 
++static int hsan_ifc_write(void __iomem *ifc, unsigned int entry, u32 port_mask)
++{
++	const u32 key[] = { 0, 0, 0, port_mask << 16, 0x30800 | entry, 0, 0 };
++
++	return hsan_ifc_write_key(ifc, entry, key);
++}
++
+ /* Each v300 ingress lookup has two 128-bit halves. */
+-static void hsan_ifc_write_lookup(void __iomem *entry, u32 first_word)
++static void hsan_ifc_write_lookup(void __iomem *entry, u32 first_word,
++				  u32 second_word)
+ {
+ 	writel(0, entry + 12);
+ 	writel(0, entry + 8);
+-	writel(0, entry + 4);
++	writel(second_word, entry + 4);
+ 	writel(first_word, entry);
+ 	writel(0, entry + 28);
+ 	writel(0, entry + 24);
+ 	writel(0, entry + 20);
+ 	writel(0, entry + 16);
++}
++
++#define STAGE1_NAPT_CFG		0x68
++#define STAGE1_NAPT_MAINLINE_CFG	0x00010000
++#define STAGE1_NAPT_STOCK_CFG	0x00010404
++#define STAGE1_FLOW_SIZE		0x410000
++#define STAGE1_FLOW_ALIGN	8
++#define STAGE1_NAPT_IPV6_DATA	0x010000
++#define STAGE1_NAPT_IPV4_HEAD	0x1aa000
++#define STAGE1_NAPT_IPV4_DATA	0x1ba000
++#define STAGE1_NAPT_USED		0x403800
++
++static_assert(STAGE1_NAPT_USED <= STAGE1_FLOW_SIZE);
++
++#define STAGE1_IFC_ACTION	0x50000
++#define STAGE1_IFC_STATS	0x60000
++#define STAGE1_IFC_INDEX	12
++#define STAGE1_IFC_STAT_ID	127
++#define STAGE1_IFC_STAT_VALID	BIT(20)
++#define STAGE1_IFC_CPU_TRAP	0x00100800
++
++static const struct {
++	u16 reg;
++	u32 offset;
++} hsan_stage1_napt_base[] = {
++	{ 0x130, 0 },
++	{ 0x138, STAGE1_NAPT_IPV6_DATA },
++	{ 0x134, STAGE1_NAPT_IPV4_HEAD },
++	{ 0x13c, STAGE1_NAPT_IPV4_DATA },
++};
++
++enum hsan_stage1_ifc_state {
++	HSAN_STAGE1_IFC_PRISTINE,
++	HSAN_STAGE1_IFC_ACTIVE,
++	HSAN_STAGE1_IFC_REMOVED,
++	HSAN_STAGE1_IFC_UNCERTAIN,
++};
++
++struct hsan_stage1 {
++	struct mutex lock;
++	void __iomem *ifc;
++	void __iomem *napt;
++	phys_addr_t flow_start;
++	enum hsan_stage1_ifc_state ifc_state;
++	bool napt_initialized;
++	bool napt_fault;
++};
++
++static int hsan_stage1_init_napt(struct hsan_stage1 *test)
++{
++	void __iomem *flow;
++	unsigned int i;
++
++	if (test->napt_initialized)
++		return 0;
++	if (test->napt_fault ||
++	    readl(test->napt + STAGE1_NAPT_CFG) != STAGE1_NAPT_MAINLINE_CFG)
++		return -EIO;
++	for (i = 0; i < ARRAY_SIZE(hsan_stage1_napt_base); i++)
++		if (readl(test->napt + hsan_stage1_napt_base[i].reg))
++			return -EBUSY;
++
++	/* The no-map carveout has no cacheable alias in this DT. */
++	flow = ioremap_wc(test->flow_start, STAGE1_FLOW_SIZE);
++	if (!flow)
++		return -ENOMEM;
++	memset_io(flow, 0, STAGE1_FLOW_SIZE);
++	wmb();
++	iounmap(flow);
++
++	for (i = 0; i < ARRAY_SIZE(hsan_stage1_napt_base); i++)
++		writel(test->flow_start + hsan_stage1_napt_base[i].offset,
++		       test->napt + hsan_stage1_napt_base[i].reg);
++	writel(STAGE1_NAPT_STOCK_CFG, test->napt + STAGE1_NAPT_CFG);
++	for (i = 0; i < ARRAY_SIZE(hsan_stage1_napt_base); i++)
++		if (readl(test->napt + hsan_stage1_napt_base[i].reg) !=
++		    test->flow_start + hsan_stage1_napt_base[i].offset)
++			goto restore;
++	if (readl(test->napt + STAGE1_NAPT_CFG) != STAGE1_NAPT_STOCK_CFG)
++		goto restore;
++	test->napt_initialized = true;
++	return 0;
++
++restore:
++	writel(STAGE1_NAPT_MAINLINE_CFG, test->napt + STAGE1_NAPT_CFG);
++	for (i = ARRAY_SIZE(hsan_stage1_napt_base); i > 0; i--)
++		writel(0, test->napt + hsan_stage1_napt_base[i - 1].reg);
++	readl(test->napt + STAGE1_NAPT_CFG);
++	test->napt_fault = true;
++	return -EIO;
++}
++
++static int hsan_stage1_set_ifc(struct hsan_stage1 *test, bool install)
++{
++	/* Exact untagged DMAC 02:00:00:06:08:01 from GEMAC2, label 4/prio 5. */
++	static const u32 match[] = {
++		0x00060801, 0x00000200, 0x00490101, BIT(HBMB_LAN2) << 16,
++		0x00135800 | STAGE1_IFC_INDEX, 0x08000000, 0,
++	};
++	static const u32 empty[ARRAY_SIZE(match)];
++	static const u32 reset_action[] = { 0, 0, 0x40000000, 0, 0, 0, 0, 0 };
++	void __iomem *action = test->ifc + STAGE1_IFC_ACTION + 32 * STAGE1_IFC_INDEX;
++	void __iomem *stat = test->ifc + STAGE1_IFC_STATS + 16 * STAGE1_IFC_STAT_ID;
++	unsigned int i;
++	u32 cmd;
++	int ret;
++
++	if (test->ifc_state == HSAN_STAGE1_IFC_UNCERTAIN)
++		return -EIO;
++	if (install == (test->ifc_state == HSAN_STAGE1_IFC_ACTIVE))
++		return 0;
++	ret = readl_poll_timeout(test->ifc + IFC_CMD, cmd, !(cmd & TABLE_BUSY),
++				 1, 1000);
++	if (ret)
++		return ret;
++
++	if (install && test->ifc_state == HSAN_STAGE1_IFC_PRISTINE) {
++		for (i = 0; i < ARRAY_SIZE(reset_action); i++)
++			if (readl(action + 4 * i) != reset_action[i])
++				return -EBUSY;
++		if (readl(test->ifc + STAGE1_IFC_ACTION) != STAGE1_IFC_CPU_TRAP)
++			return -EIO;
++		writel(0, stat + 12);
++		writel(STAGE1_IFC_STAT_VALID, stat + 8);
++		writel(0, stat + 4);
++		writel(0, stat);
++		hsan_ifc_write_lookup(action, STAGE1_IFC_CPU_TRAP,
++				      STAGE1_IFC_STAT_ID << 13);
++		if (readl(stat + 8) != STAGE1_IFC_STAT_VALID ||
++		    readl(action) != STAGE1_IFC_CPU_TRAP ||
++		    readl(action + 4) != STAGE1_IFC_STAT_ID << 13) {
++			test->ifc_state = HSAN_STAGE1_IFC_UNCERTAIN;
++			return -EIO;
++		}
++	}
++
++	ret = hsan_ifc_write_key(test->ifc, STAGE1_IFC_INDEX, install ? match : empty);
++	if (ret)
++		test->ifc_state = HSAN_STAGE1_IFC_UNCERTAIN;
++	else
++		test->ifc_state = install ? HSAN_STAGE1_IFC_ACTIVE : HSAN_STAGE1_IFC_REMOVED;
++	/* Retain the CPU trap and counter for in-flight packets and post-remove sampling. */
++	return ret;
++}
++
++static int hsan_stage1_status_show(struct seq_file *m, void *data)
++{
++	static const char * const state[] = {
++		[HSAN_STAGE1_IFC_PRISTINE] = "pristine",
++		[HSAN_STAGE1_IFC_ACTIVE] = "active",
++		[HSAN_STAGE1_IFC_REMOVED] = "removed",
++		[HSAN_STAGE1_IFC_UNCERTAIN] = "uncertain",
++	};
++	static const unsigned int ifc_indices[] = { 0, 1, STAGE1_IFC_INDEX };
++	struct hsan_stage1 *test = m->private;
++	void __iomem *stat = test->ifc + STAGE1_IFC_STATS + 16 * STAGE1_IFC_STAT_ID;
++	unsigned int i, word, index;
++	u32 stat0, stat1, stat2, stat3;
++	u64 frames, octets;
++
++	mutex_lock(&test->lock);
++	seq_printf(m, "flow_start=%pa napt_initialized=%u napt_fault=%u\n",
++		   &test->flow_start, test->napt_initialized, test->napt_fault);
++	seq_printf(m, "NAPT+%03x %08x\n", STAGE1_NAPT_CFG,
++		   readl(test->napt + STAGE1_NAPT_CFG));
++	for (i = 0; i < ARRAY_SIZE(hsan_stage1_napt_base); i++)
++		seq_printf(m, "NAPT+%03x %08x\n", hsan_stage1_napt_base[i].reg,
++			   readl(test->napt + hsan_stage1_napt_base[i].reg));
++	seq_printf(m, "ifc_state=%s IFC+118=%08x IFC+120=%08x\n",
++		   state[test->ifc_state], readl(test->ifc + 0x118),
++		   readl(test->ifc + IFC_CMD));
++	for (i = 0; i < ARRAY_SIZE(ifc_indices); i++) {
++		index = ifc_indices[i];
++		seq_printf(m, "IFC_ACTION %u", index);
++		for (word = 0; word < 8; word++)
++			seq_printf(m, " %08x", readl(test->ifc + STAGE1_IFC_ACTION +
++						 32 * index + 4 * word));
++		seq_putc(m, '\n');
++	}
++	for (i = 0x1100; i <= 0x111c; i += 4)
++		seq_printf(m, "IFC+%04x %08x\n", i, readl(test->ifc + i));
++	stat0 = readl(stat);
++	stat1 = readl(stat + 4);
++	stat2 = readl(stat + 8);
++	stat3 = readl(stat + 12);
++	frames = ((u64)(stat1 & 0xf) << 32) | stat0;
++	octets = ((u64)(stat2 & 0xfffff) << 28) | (stat1 >> 4);
++	seq_printf(m, "IFC_STAT %u %08x %08x %08x %08x frames=%llu raw_octets=%llu\n",
++		   STAGE1_IFC_STAT_ID, stat0, stat1, stat2, stat3, frames, octets);
++	mutex_unlock(&test->lock);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(hsan_stage1_status);
++
++static ssize_t hsan_stage1_control_write(struct file *file,
++					 const char __user *buf, size_t size,
++					 loff_t *pos)
++{
++	struct hsan_stage1 *test = file->private_data;
++	char line[32];
++	int ret;
++
++	if (!size || size >= sizeof(line))
++		return -EINVAL;
++	if (copy_from_user(line, buf, size))
++		return -EFAULT;
++	line[size] = '\0';
++
++	mutex_lock(&test->lock);
++	if (sysfs_streq(line, "napt-init"))
++		ret = hsan_stage1_init_napt(test);
++	else if (sysfs_streq(line, "ifc-install"))
++		ret = hsan_stage1_set_ifc(test, true);
++	else if (sysfs_streq(line, "ifc-remove"))
++		ret = hsan_stage1_set_ifc(test, false);
++	else
++		ret = -EINVAL;
++	mutex_unlock(&test->lock);
++	if (ret)
++		return ret;
++	return size;
++}
++
++static const struct file_operations hsan_stage1_control_fops = {
++	.owner = THIS_MODULE,
++	.open = simple_open,
++	.write = hsan_stage1_control_write,
++};
++
++static void hsan_stage1_remove_debugfs(void *data)
++{
++	debugfs_remove(data);
++}
++
++static void hsan_stage1_debugfs_init(struct platform_device *pdev, void __iomem *ifc)
++{
++	struct device *dev = &pdev->dev;
++	struct device_node *region;
++	struct resource *ifc_regs, flow;
++	struct hsan_stage1 *test;
++	struct dentry *root;
++	int index, ret;
++
++	if (!IS_ENABLED(CONFIG_DEBUG_FS))
++		return;
++	ifc_regs = platform_get_resource_byname(pdev, IORESOURCE_MEM, "ifc");
++	if (!ifc_regs || resource_size(ifc_regs) <
++	    STAGE1_IFC_STATS + 16 * (STAGE1_IFC_STAT_ID + 1))
++		return;
++	index = of_property_match_string(dev->of_node, "memory-region-names", "napt-flow");
++	if (index < 0)
++		return;
++	region = of_parse_phandle(dev->of_node, "memory-region", index);
++	if (!region)
++		return;
++	ret = of_address_to_resource(region, 0, &flow);
++	if (!of_property_read_bool(region, "no-map"))
++		ret = -EINVAL;
++	of_node_put(region);
++	if (ret || resource_size(&flow) != STAGE1_FLOW_SIZE || !flow.start ||
++	    !IS_ALIGNED(flow.start, STAGE1_FLOW_ALIGN) || flow.end > U32_MAX)
++		return;
++
++	test = devm_kzalloc(dev, sizeof(*test), GFP_KERNEL);
++	if (!test)
++		return;
++	test->napt = devm_platform_ioremap_resource_byname(pdev, "napt");
++	if (IS_ERR(test->napt))
++		return;
++	test->ifc = ifc;
++	test->flow_start = flow.start;
++	mutex_init(&test->lock);
++	root = debugfs_create_dir("hsan-pie-stage1", NULL);
++	if (IS_ERR_OR_NULL(root))
++		return;
++	if (devm_add_action_or_reset(dev, hsan_stage1_remove_debugfs, root))
++		return;
++	debugfs_create_file("status", 0400, root, test, &hsan_stage1_status_fops);
++	debugfs_create_file("control", 0200, root, test, &hsan_stage1_control_fops);
+ }
+ 
+ static int hsan_init_switch(struct platform_device *pdev, struct hsan_pie *priv)
+@@ -805,6 +1097,7 @@
+ 	ifc = devm_platform_ioremap_resource_byname(pdev, "ifc");
+ 	if (IS_ERR(ifc))
+ 		return PTR_ERR(ifc);
++	priv->ifc = ifc;
+ 	opp = devm_platform_ioremap_resource_byname(pdev, "opp");
+ 	if (IS_ERR(opp))
+ 		return PTR_ERR(opp);
+@@ -837,9 +1130,9 @@
+ 		return dev_err_probe(dev, ret, "cannot program switch ingress entry one\n");
+ 
+ 	/* Mirror the two ingress entries into the OPP lookup SRAM. */
+-	hsan_ifc_write_lookup(ifc + 0x50000, 0x00100800);
++	hsan_ifc_write_lookup(ifc + 0x50000, 0x00100800, 0);
+ 	value = (port_mask << 16) | 0x1000;
+-	hsan_ifc_write_lookup(ifc + 0x50020, value);
++	hsan_ifc_write_lookup(ifc + 0x50020, value, 0);
+ 	if (readl(ifc + 0x50020) != value)
+ 		dev_warn(dev, "switch ingress lookup SRAM did not retain its value\n");
+ 	for_each_set_bit(port, &port_mask, 16)
+@@ -1046,7 +1339,11 @@
+ 		if (ret)
+ 			return ret;
+ 	}
+-	return devm_register_netdev(dev, lan2);
++	ret = devm_register_netdev(dev, lan2);
++	if (ret)
++		return ret;
++	hsan_stage1_debugfs_init(pdev, priv->ifc);
++	return 0;
+ }
+ 
+ static const struct of_device_id hsan_pie_of_match[] = {

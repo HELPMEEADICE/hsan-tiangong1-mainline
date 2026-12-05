@@ -1,0 +1,120 @@
+--- a/drivers/net/ethernet/hisilicon/hsan-pie.c
++++ b/drivers/net/ethernet/hisilicon/hsan-pie.c
+@@ -891,6 +891,12 @@
+ 	HSAN_NAPT_TEST_UNCERTAIN,
+ };
+ 
++enum hsan_napt_pa_state {
++	HSAN_NAPT_PA_IDLE,
++	HSAN_NAPT_PA_ACTIVE,
++	HSAN_NAPT_PA_UNCERTAIN,
++};
++
+ struct hsan_stage1 {
+ 	struct mutex lock;
+ 	void __iomem *ifc;
+@@ -901,6 +907,8 @@
+ 	void __iomem *napt_l3_config;
+ 	void __iomem *napt_pa_704;
+ 	void __iomem *napt_pa_port10;
++	u32 napt_pa_port10_saved[4];
++	enum hsan_napt_pa_state napt_pa_state;
+ 	struct hsan_pie *pie;
+ 	phys_addr_t flow_start;
+ 	enum hsan_stage1_ifc_state ifc_state;
+@@ -1363,6 +1371,62 @@
+ 	return 0;
+ }
+ 
++/* hi_pfe_init() (ELF .text+0x3208/0x322c) sets PA port rows' word 0 bit 19. */
++#define NAPT_PA_PORT_PROFILE_BIT	BIT(19)
++
++static int hsan_napt_test_port10_profile(struct hsan_stage1 *test, bool enable)
++{
++	void __iomem *row = test->napt_pa_port10;
++	u32 wanted[4], actual[4], cmd;
++	int ret;
++
++	lockdep_assert_held(&test->lock);
++	if (!row)
++		return -EOPNOTSUPP;
++	if (enable && test->napt_pa_state == HSAN_NAPT_PA_UNCERTAIN)
++		return -EIO;
++	if ((enable && test->napt_pa_state == HSAN_NAPT_PA_ACTIVE) ||
++	    (!enable && test->napt_pa_state == HSAN_NAPT_PA_IDLE))
++		return 0;
++	if (test->napt_test_state == HSAN_NAPT_TEST_ACTIVE ||
++	    test->ifc_state == HSAN_STAGE1_IFC_ACTIVE)
++		return -EBUSY;
++	if (enable && (!test->napt_initialized || test->napt_fault ||
++		       test->napt_test_state == HSAN_NAPT_TEST_UNCERTAIN ||
++		       test->ifc_state == HSAN_STAGE1_IFC_UNCERTAIN))
++		return -EAGAIN;
++	ret = hsan_napt_test_wait_idle(test);
++	if (ret)
++		return ret;
++	ret = readl_poll_timeout(test->ifc + IFC_CMD, cmd, !(cmd & TABLE_BUSY), 1, 1000);
++	if (ret)
++		return ret;
++
++	if (enable) {
++		hsan_napt_test_read_row(row, test->napt_pa_port10_saved);
++		if (test->napt_pa_port10_saved[0] & NAPT_PA_PORT_PROFILE_BIT)
++			return -EALREADY;
++	}
++	memcpy(wanted, test->napt_pa_port10_saved, sizeof(wanted));
++	if (enable)
++		wanted[0] |= NAPT_PA_PORT_PROFILE_BIT;
++
++	/* Write the full 128-bit row in the original order, preserving other bits. */
++	hsan_napt_test_write_row(row, wanted);
++	hsan_napt_test_read_row(row, actual);
++	if (!memcmp(actual, wanted, sizeof(actual))) {
++		test->napt_pa_state = enable ? HSAN_NAPT_PA_ACTIVE : HSAN_NAPT_PA_IDLE;
++		return 0;
++	}
++
++	/* Preserve the saved baseline for an explicit recovery or RAM reboot. */
++	hsan_napt_test_write_row(row, test->napt_pa_port10_saved);
++	hsan_napt_test_read_row(row, actual);
++	test->napt_pa_state = memcmp(actual, test->napt_pa_port10_saved, sizeof(actual)) ?
++			     HSAN_NAPT_PA_UNCERTAIN : HSAN_NAPT_PA_IDLE;
++	return !enable && test->napt_pa_state == HSAN_NAPT_PA_IDLE ? 0 : -EIO;
++}
++
+ static int hsan_napt_test_insert(struct hsan_stage1 *test, unsigned int path)
+ {
+ 	const u8 egress = hsan_napt_test_egress[path].port;
+@@ -1397,7 +1461,8 @@
+ 	if (!test->napt_initialized)
+ 		return -EAGAIN;
+ 	if (test->ifc_state == HSAN_STAGE1_IFC_UNCERTAIN ||
+-	    test->napt_test_state == HSAN_NAPT_TEST_UNCERTAIN)
++	    test->napt_test_state == HSAN_NAPT_TEST_UNCERTAIN ||
++	    test->napt_pa_state == HSAN_NAPT_PA_UNCERTAIN)
+ 		return -EIO;
+ 	if (test->napt_test_state == HSAN_NAPT_TEST_ACTIVE)
+ 		return test->napt_test_egress == egress ? 0 : -EBUSY;
+@@ -1545,6 +1610,11 @@
+ 		hsan_napt_test_read_row(test->napt_pa_port10, words);
+ 		seq_printf(m, "NAPT_INGRESS PA_PORT10 %08x %08x %08x %08x\n",
+ 			   words[0], words[1], words[2], words[3]);
++		seq_printf(m, "NAPT_PA_PROFILE active=%u uncertain=%u saved=%08x %08x %08x %08x\n",
++			   test->napt_pa_state == HSAN_NAPT_PA_ACTIVE,
++			   test->napt_pa_state == HSAN_NAPT_PA_UNCERTAIN,
++			   test->napt_pa_port10_saved[0], test->napt_pa_port10_saved[1],
++			   test->napt_pa_port10_saved[2], test->napt_pa_port10_saved[3]);
+ 	}
+ 	if (test->napt_l3_config) {
+ 		hsan_napt_test_read_row(test->napt_l3_config, words);
+@@ -1730,6 +1800,10 @@
+ 		ret = hsan_napt_test_lookup_init(test);
+ 	else if (sysfs_streq(line, "napt-direct-stat"))
+ 		ret = hsan_napt_test_enable_direct_stat(test);
++	else if (sysfs_streq(line, "napt-pa-port10-stock"))
++		ret = hsan_napt_test_port10_profile(test, true);
++	else if (sysfs_streq(line, "napt-pa-port10-restore"))
++		ret = hsan_napt_test_port10_profile(test, false);
+ 	else if (sysfs_streq(line, "napt-install"))
+ 		ret = hsan_napt_test_insert(test, 0);
+ 	else if (sysfs_streq(line, "napt-install-cpu"))

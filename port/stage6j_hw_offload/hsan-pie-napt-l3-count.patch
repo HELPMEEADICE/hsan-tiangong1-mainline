@@ -1,0 +1,50 @@
+--- a/drivers/net/ethernet/hisilicon/hsan-pie.c
++++ b/drivers/net/ethernet/hisilicon/hsan-pie.c
+@@ -839,6 +839,7 @@
+ 	void __iomem *ifc;
+ 	void __iomem *napt;
+ 	void __iomem *napt_pub;
++	void __iomem *napt_l3_count;
+ 	struct hsan_pie *pie;
+ 	phys_addr_t flow_start;
+ 	enum hsan_stage1_ifc_state ifc_state;
+@@ -1302,14 +1303,13 @@
+ 	};
+ 	unsigned int i;
+ 
+-	/*
+-	 * The archived receive aggregate adds the L3 bank's input.
+-	 * Report just the IFC component here and leave the L3 bank unmapped.
+-	 */
++	/* The archive sums the two ingress components. Keep both raw readings. */
+ 	seq_printf(m, "NAPT_PIPE ifc_to_napt=%u", readl(test->ifc + 0x1024));
+ 	for (i = 0; i < ARRAY_SIZE(counters); i++)
+ 		seq_printf(m, " %s=%u", counters[i].name, readl(test->napt + counters[i].reg));
+ 	seq_putc(m, '\n');
++	if (test->napt_l3_count)
++		seq_printf(m, "NAPT_L3 l3_to_napt=%u\n", readl(test->napt_l3_count));
+ }
+ 
+ static void hsan_napt_test_show(struct seq_file *m, struct hsan_stage1 *test)
+@@ -1469,7 +1469,7 @@
+ {
+ 	struct device *dev = &pdev->dev;
+ 	struct device_node *region;
+-	struct resource *ifc_regs, *napt_regs, *pub_regs, flow;
++	struct resource *ifc_regs, *napt_regs, *pub_regs, *l3_count, flow;
+ 	struct hsan_stage1 *test;
+ 	struct dentry *root;
+ 	int index, ret;
+@@ -1508,6 +1508,12 @@
+ 		test->napt_pub = devm_ioremap_resource(dev, pub_regs);
+ 		if (IS_ERR(test->napt_pub))
+ 			test->napt_pub = NULL;
++	}
++	l3_count = platform_get_resource_byname(pdev, IORESOURCE_MEM, "l3-napt-count");
++	if (l3_count && resource_size(l3_count) == sizeof(u32)) {
++		test->napt_l3_count = devm_ioremap_resource(dev, l3_count);
++		if (IS_ERR(test->napt_l3_count))
++			test->napt_l3_count = NULL;
+ 	}
+ 	test->pie = priv;
+ 	test->ifc = priv->ifc;

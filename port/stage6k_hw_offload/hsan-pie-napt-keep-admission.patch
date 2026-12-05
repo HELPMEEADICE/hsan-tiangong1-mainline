@@ -1,0 +1,49 @@
+--- a/drivers/net/ethernet/hisilicon/hsan-pie.c
++++ b/drivers/net/ethernet/hisilicon/hsan-pie.c
+@@ -1677,18 +1677,29 @@
+ 	return ret;
+ }
+ 
+-static int hsan_napt_test_remove(struct hsan_stage1 *test)
++static int hsan_napt_test_remove(struct hsan_stage1 *test, bool keep_admission)
+ {
+ 	unsigned int offset;
+-	int ifc_ret, ret;
++	int ifc_ret = 0, ret;
+ 	u32 value;
+ 
+ 	if (!test->napt_pub)
+ 		return -EOPNOTSUPP;
+-	ifc_ret = hsan_stage1_set_ifc(test, false);
+-	if (test->ifc_selector_active || test->ifc_selector_uncertain ||
+-	    test->ifc_slot0_bypass || test->ifc_slot0_uncertain)
+-		return ifc_ret ?: -EIO;
++	if (keep_admission) {
++		/* The exact ingress key remains live during post-erase NAPT miss replay. */
++		if (test->napt_test_state != HSAN_NAPT_TEST_ACTIVE ||
++		    !test->napt_test_slot_valid || test->napt_test_egress != HBMB_LAN1 ||
++		    test->ifc_state != HSAN_STAGE1_IFC_ACTIVE ||
++		    test->ifc_action_first != STAGE1_IFC_FWD_IP ||
++		    !test->ifc_slot0_bypass || test->ifc_slot0_uncertain ||
++		    test->ifc_selector_active || test->ifc_selector_uncertain)
++			return -EAGAIN;
++	} else {
++		ifc_ret = hsan_stage1_set_ifc(test, false);
++		if (test->ifc_selector_active || test->ifc_selector_uncertain ||
++		    test->ifc_slot0_bypass || test->ifc_slot0_uncertain)
++			return ifc_ret ?: -EIO;
++	}
+ 	if (test->napt_test_state == HSAN_NAPT_TEST_UNCERTAIN)
+ 		return -EIO;
+ 	if (!test->napt_test_slot_valid)
+@@ -2048,7 +2059,9 @@
+ 	else if (sysfs_streq(line, "napt-install-lan1"))
+ 		ret = hsan_napt_test_insert(test, 2);
+ 	else if (sysfs_streq(line, "napt-remove"))
+-		ret = hsan_napt_test_remove(test);
++		ret = hsan_napt_test_remove(test, false);
++	else if (sysfs_streq(line, "napt-remove-keep-admission"))
++		ret = hsan_napt_test_remove(test, true);
+ 	else if (sysfs_streq(line, "napt-query-slot"))
+ 		ret = hsan_napt_test_query_slot(test);
+ 	else if (sysfs_streq(line, "ifc-install"))

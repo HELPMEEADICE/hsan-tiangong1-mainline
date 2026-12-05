@@ -1,0 +1,100 @@
+--- a/drivers/net/ethernet/hisilicon/hsan-pie.c
++++ b/drivers/net/ethernet/hisilicon/hsan-pie.c
+@@ -863,6 +863,8 @@
+ #define STAGE1_IFC_STAT_ID	127
+ #define STAGE1_IFC_STAT_VALID	BIT(20)
+ #define STAGE1_IFC_FWD_NONE	0
++/* hi_pfe_ifc_init() selects opcode 7 for l4t and ip_frame rules. */
++#define STAGE1_IFC_FWD_IP	(7 << 10)
+ #define STAGE1_IFC_CPU_TRAP	0x00100800
+ 
+ static const struct {
+@@ -976,9 +978,10 @@
+ 	void __iomem *action = test->ifc + STAGE1_IFC_ACTION + 32 * STAGE1_IFC_INDEX;
+ 	void __iomem *stat = test->ifc + STAGE1_IFC_STATS + 16 * STAGE1_IFC_STAT_ID;
+ 	unsigned int i;
+-	u32 cmd;
++	u32 old_stat[4], cmd;
+ 	int ret;
+ 
++	lockdep_assert_held(&test->lock);
+ 	if (test->ifc_state == HSAN_STAGE1_IFC_UNCERTAIN)
+ 		return -EIO;
+ 	/* Retire the owned action across removals; compare another mode on a new boot. */
+@@ -998,6 +1001,10 @@
+ 				return -EBUSY;
+ 		if (readl(test->ifc + STAGE1_IFC_ACTION) != STAGE1_IFC_CPU_TRAP)
+ 			return -EIO;
++		for (i = 0; i < ARRAY_SIZE(old_stat); i++)
++			old_stat[i] = readl(stat + 4 * i);
++		if (first_word == STAGE1_IFC_FWD_IP && memchr_inv(old_stat, 0, sizeof(old_stat)))
++			return -EBUSY;
+ 		writel(0, stat + 12);
+ 		writel(STAGE1_IFC_STAT_VALID, stat + 8);
+ 		writel(0, stat + 4);
+@@ -1010,20 +1017,41 @@
+ 		readl(stat + 12);
+ 		if (cmd != STAGE1_IFC_STAT_VALID ||
+ 		    readl(action) != first_word ||
+-		    readl(action + 4) != STAGE1_IFC_STAT_ID << 13) {
++		    readl(action + 4) != STAGE1_IFC_STAT_ID << 13)
++			goto restore_unpublished;
++		test->ifc_action_first = first_word;
++	}
++
++	ret = hsan_ifc_write_key(test->ifc, STAGE1_IFC_INDEX, install ? match : empty);
++	if (ret) {
++		test->ifc_state = HSAN_STAGE1_IFC_UNCERTAIN;
++		/* A failed write can have reached lookup. Try to disarm the owned key. */
++		if (!readl_poll_timeout(test->ifc + IFC_CMD, cmd, !(cmd & TABLE_BUSY), 1, 1000) &&
++		    !hsan_ifc_write_key(test->ifc, STAGE1_IFC_INDEX, empty))
++			test->ifc_state = HSAN_STAGE1_IFC_REMOVED;
++		return ret;
++	}
++	/* Retain action and counter for in-flight packets and post-remove sampling. */
++	test->ifc_state = install ? HSAN_STAGE1_IFC_ACTIVE : HSAN_STAGE1_IFC_REMOVED;
++	return 0;
++
++restore_unpublished:
++	/* No key command was issued. Restore the saved setup in SRAM write order. */
++	for (i = 4; i > 0; i--)
++		writel(reset_action[i - 1], action + 4 * (i - 1));
++	for (i = ARRAY_SIZE(reset_action); i > 4; i--)
++		writel(reset_action[i - 1], action + 4 * (i - 1));
++	for (i = ARRAY_SIZE(old_stat); i > 0; i--)
++		writel(old_stat[i - 1], stat + 4 * (i - 1));
++	for (i = 0; i < ARRAY_SIZE(reset_action); i++) {
++		if (readl(action + 4 * i) != reset_action[i])
+ 			test->ifc_state = HSAN_STAGE1_IFC_UNCERTAIN;
+-			return -EIO;
+-		}
+-		test->ifc_action_first = first_word;
+-	}
+-
+-	ret = hsan_ifc_write_key(test->ifc, STAGE1_IFC_INDEX, install ? match : empty);
+-	if (ret)
+-		test->ifc_state = HSAN_STAGE1_IFC_UNCERTAIN;
+-	else
+-		test->ifc_state = install ? HSAN_STAGE1_IFC_ACTIVE : HSAN_STAGE1_IFC_REMOVED;
+-	/* Retain the action and counter for in-flight packets and post-remove sampling. */
+-	return ret;
++	}
++	for (i = 0; i < ARRAY_SIZE(old_stat); i++) {
++		if (readl(stat + 4 * i) != old_stat[i])
++			test->ifc_state = HSAN_STAGE1_IFC_UNCERTAIN;
++	}
++	return -EIO;
+ }
+ 
+ static int hsan_stage1_set_ifc(struct hsan_stage1 *test, bool install)
+@@ -1717,6 +1745,10 @@
+ 	else if (sysfs_streq(line, "ifc-install-no-fwd"))
+ 		ret = test->napt_test_state == HSAN_NAPT_TEST_ACTIVE ?
+ 		      hsan_stage1_set_ifc_action(test, true, STAGE1_IFC_FWD_NONE) : -EAGAIN;
++	else if (sysfs_streq(line, "ifc-install-napt"))
++		ret = test->napt_test_state == HSAN_NAPT_TEST_ACTIVE &&
++		      test->napt_test_egress == HBMB_LAN1 ?
++		      hsan_stage1_set_ifc_action(test, true, STAGE1_IFC_FWD_IP) : -EAGAIN;
+ 	else
+ 		ret = -EINVAL;
+ 	if (str_has_prefix(line, "napt-"))

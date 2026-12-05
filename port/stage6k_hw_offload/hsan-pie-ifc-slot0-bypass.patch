@@ -1,0 +1,145 @@
+--- a/drivers/net/ethernet/hisilicon/hsan-pie.c
++++ b/drivers/net/ethernet/hisilicon/hsan-pie.c
+@@ -870,6 +870,7 @@
+ #define STAGE1_IFC_SELECTOR	0x118
+ #define STAGE1_IFC_SELECTOR_MAINLINE	1
+ #define STAGE1_IFC_SELECTOR_STOCK	0
++#define STAGE1_IFC_SLOT0_PORTS	(GENMASK(15, 0) & ~BIT(DP_CPU_PORT))
+ #define STAGE1_IFC_FWD_NONE	0
+ /* hi_pfe_ifc_init() selects opcode 7 for l4t and ip_frame rules. */
+ #define STAGE1_IFC_FWD_IP	(7 << 10)
+@@ -935,8 +936,12 @@
+ 	u32 ifc_action_first;
+ 	u32 ifc_action_third;
+ 	u32 ifc_selector_saved;
++	u32 ifc_slot0_completion;
++	u32 ifc_slot0_staging;
+ 	bool ifc_selector_active;
+ 	bool ifc_selector_uncertain;
++	bool ifc_slot0_bypass;
++	bool ifc_slot0_uncertain;
+ 	bool napt_initialized;
+ 	bool napt_fault;
+ 	enum hsan_napt_test_state napt_test_state;
+@@ -1009,6 +1014,8 @@
+ 	lockdep_assert_held(&test->lock);
+ 	if (stock && test->ifc_selector_uncertain)
+ 		return -EIO;
++	if (stock && (test->ifc_slot0_bypass || test->ifc_slot0_uncertain))
++		return -EBUSY;
+ 	if (!stock && !test->ifc_selector_active && !test->ifc_selector_uncertain)
+ 		return 0;
+ 	if (stock && (test->ifc_state != HSAN_STAGE1_IFC_ACTIVE ||
+@@ -1041,6 +1048,62 @@
+ 	test->ifc_selector_uncertain = readl(selector) != test->ifc_selector_saved;
+ 	test->ifc_selector_active = test->ifc_selector_uncertain;
+ 	return !stock && !test->ifc_selector_uncertain ? 0 : -EIO;
++}
++
++static int hsan_stage1_publish_slot0(struct hsan_stage1 *test, u32 ports)
++{
++	u32 value;
++	int ret;
++
++	ret = readl_poll_timeout(test->ifc + IFC_CMD, value, !(value & TABLE_BUSY), 1, 1000);
++	if (!ret)
++		ret = hsan_ifc_write(test->ifc, 0, ports);
++	test->ifc_slot0_completion = readl(test->ifc + IFC_CMD);
++	test->ifc_slot0_staging = readl(test->ifc + 0x144);
++	if (ret)
++		return ret;
++	if ((test->ifc_slot0_completion & (TABLE_BUSY | TABLE_ERROR | GENMASK(8, 0))) ||
++	    test->ifc_slot0_staging != ports << 16)
++		return -EIO;
++	return 0;
++}
++
++/* Use the same slot 0 key as switch initialization, excluding only port 10. */
++static int hsan_stage1_set_slot0_bypass(struct hsan_stage1 *test, bool bypass)
++{
++	u32 ports = STAGE1_IFC_SLOT0_PORTS;
++	int ret;
++
++	lockdep_assert_held(&test->lock);
++	if (bypass && test->ifc_slot0_uncertain)
++		return -EIO;
++	if (!bypass && !test->ifc_slot0_bypass && !test->ifc_slot0_uncertain)
++		return 0;
++	if (bypass) {
++		if (test->ifc_state != HSAN_STAGE1_IFC_ACTIVE ||
++		    (test->ifc_action_first != STAGE1_IFC_FWD_IP &&
++		     test->ifc_action_first != STAGE1_IFC_FWD_GEMAC3))
++			return -EAGAIN;
++		if (test->ifc_selector_active || test->ifc_selector_uncertain ||
++		    readl(test->ifc + STAGE1_IFC_SELECTOR) != STAGE1_IFC_SELECTOR_MAINLINE ||
++		    readl(test->ifc + STAGE1_IFC_ACTION) != STAGE1_IFC_CPU_TRAP)
++			return -EBUSY;
++		if (test->ifc_slot0_bypass)
++			return 0;
++		ports &= ~BIT(HBMB_LAN2);
++	}
++
++	ret = hsan_stage1_publish_slot0(test, ports);
++	if (!ret) {
++		test->ifc_slot0_bypass = bypass;
++		test->ifc_slot0_uncertain = false;
++		return 0;
++	}
++
++	/* A failed key command may have changed the slot. Restore the original key. */
++	test->ifc_slot0_uncertain = hsan_stage1_publish_slot0(test, STAGE1_IFC_SLOT0_PORTS) != 0;
++	test->ifc_slot0_bypass = test->ifc_slot0_uncertain;
++	return !bypass && !test->ifc_slot0_uncertain ? 0 : ret;
+ }
+ 
+ static int hsan_stage1_set_ifc_action(struct hsan_stage1 *test, bool install,
+@@ -1062,6 +1125,9 @@
+ 
+ 	lockdep_assert_held(&test->lock);
+ 	if (!install) {
++		ret = hsan_stage1_set_slot0_bypass(test, false);
++		if (ret)
++			return ret;
+ 		ret = hsan_stage1_set_ifc_selector(test, false);
+ 		if (ret)
+ 			return ret;
+@@ -1620,7 +1686,8 @@
+ 	if (!test->napt_pub)
+ 		return -EOPNOTSUPP;
+ 	ifc_ret = hsan_stage1_set_ifc(test, false);
+-	if (test->ifc_selector_active || test->ifc_selector_uncertain)
++	if (test->ifc_selector_active || test->ifc_selector_uncertain ||
++	    test->ifc_slot0_bypass || test->ifc_slot0_uncertain)
+ 		return ifc_ret ?: -EIO;
+ 	if (test->napt_test_state == HSAN_NAPT_TEST_UNCERTAIN)
+ 		return -EIO;
+@@ -1886,6 +1953,9 @@
+ 	seq_printf(m, "NAPT_IFC_SELECTOR active=%u uncertain=%u saved=%08x\n",
+ 		   test->ifc_selector_active, test->ifc_selector_uncertain,
+ 		   test->ifc_selector_saved);
++	seq_printf(m, "NAPT_IFC_SLOT0 bypass=%u uncertain=%u completion=%08x staging_144=%08x\n",
++		   test->ifc_slot0_bypass, test->ifc_slot0_uncertain,
++		   test->ifc_slot0_completion, test->ifc_slot0_staging);
+ 	for (i = 0; i < ARRAY_SIZE(ifc_indices); i++) {
+ 		index = ifc_indices[i];
+ 		seq_printf(m, "IFC_ACTION %u", index);
+@@ -1989,6 +2059,10 @@
+ 		ret = hsan_stage1_set_ifc_selector(test, true);
+ 	else if (sysfs_streq(line, "ifc-selector-restore"))
+ 		ret = hsan_stage1_set_ifc_selector(test, false);
++	else if (sysfs_streq(line, "ifc-slot0-bypass-gemac2"))
++		ret = hsan_stage1_set_slot0_bypass(test, true);
++	else if (sysfs_streq(line, "ifc-slot0-restore"))
++		ret = hsan_stage1_set_slot0_bypass(test, false);
+ 	else if (sysfs_streq(line, "ifc-install-no-fwd"))
+ 		ret = test->napt_test_state == HSAN_NAPT_TEST_ACTIVE ?
+ 		      hsan_stage1_set_ifc_action(test, true, STAGE1_IFC_FWD_NONE, 0) : -EAGAIN;
+@@ -2153,7 +2227,7 @@
+ 	ret = hsan_init_eqm(priv, eqm);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "cannot program switch queue tables\n");
+-	ret = hsan_ifc_write(ifc, 0, 0xffff & ~BIT(DP_CPU_PORT));
++	ret = hsan_ifc_write(ifc, 0, STAGE1_IFC_SLOT0_PORTS);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "cannot program switch ingress entry zero\n");
+ 	ret = hsan_ifc_write(ifc, 1, BIT(DP_CPU_PORT));

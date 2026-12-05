@@ -1,0 +1,180 @@
+--- a/drivers/net/ethernet/hisilicon/hsan-pie.c
++++ b/drivers/net/ethernet/hisilicon/hsan-pie.c
+@@ -24,6 +24,7 @@
+ #include <linux/of_net.h>
+ #include <linux/platform_device.h>
+ #include <linux/reset.h>
++#include <linux/rtnetlink.h>
+ #include <linux/seq_file.h>
+ #include <linux/sizes.h>
+ #include <linux/string.h>
+@@ -49,6 +50,10 @@
+ #define MAC_MODE_CHANGE		0x18
+ #define MAC_ENABLE		0x1c
+ #define MAC_FULL_DUPLEX		BIT(2)
++#define MAC_LOOPBACK		0x6c
++#define MAC_LOOPBACK_MASK	(BIT(0) | BIT(2))
++#define MAC_MIB_RX_FRAMES	0x400
++#define MAC_MIB_TX_FRAMES	0x4d0
+ 
+ #define PIE_RX_IRQ(c)		(0x300 + 4 * (c))
+ #define PIE_RX_MASK(c)		(0x400 + 4 * (c))
+@@ -104,6 +109,9 @@
+ 	struct rtnl_link_stats64 stats;
+ 	u32 number;
+ 	bool running;
++	u32 test_loopback;
++	u32 test_saved_loopback;
++	u32 test_saved_mode;
+ };
+ 
+ struct hsan_tx_slot {
+@@ -204,6 +212,8 @@
+ 	struct phy_device *phy = ndev->phydev;
+ 	u32 mode;
+ 
++	if (port->test_loopback)
++		return;
+ 	if (!phy->link) {
+ 		writel(0, port->mac + MAC_ENABLE);
+ 		return;
+@@ -229,6 +239,48 @@
+ 	writel(0, port->mac + MAC_MODE_CHANGE);
+ 	writel(1, port->mac + MAC_ENABLE);
+ 	phy_print_status(phy);
++}
++
++/* Test only. The normal PHY state machine retains ownership outside the trial. */
++static int hsan_gemac3_loopback(struct hsan_port *port, u32 value)
++{
++	struct net_device *ndev = port->ndev;
++	void __iomem *mac = port->mac;
++	u32 loop, mode;
++	int ret = 0;
++
++	mutex_lock(&ndev->phydev->lock);
++	if (value && (!netif_running(ndev) || ndev->phydev->link)) {
++		ret = -EBUSY;
++		goto out;
++	}
++	if (value == port->test_loopback)
++		goto out;
++	if (value && !port->test_loopback) {
++		port->test_saved_loopback = readl(mac + MAC_LOOPBACK);
++		port->test_saved_mode = readl(mac + MAC_MODE);
++	}
++	loop = port->test_saved_loopback;
++	mode = port->test_saved_mode;
++	if (value) {
++		loop = (loop & ~MAC_LOOPBACK_MASK) | value;
++		mode = MAC_FULL_DUPLEX | 2; /* 1000 Mb/s, full duplex */
++	}
++	writel(0, mac + MAC_ENABLE);
++	writel(1, mac + MAC_MODE_CHANGE);
++	writel(mode, mac + MAC_MODE);
++	writel(loop, mac + MAC_LOOPBACK);
++	writel(0, mac + MAC_MODE_CHANGE);
++	WRITE_ONCE(port->test_loopback, value);
++	if (value)
++		writel(1, mac + MAC_ENABLE);
++	else if (ndev->phydev->link)
++		hsan_adjust_link(ndev);
++	if (readl(mac + MAC_LOOPBACK) != loop)
++		ret = -EIO;
++out:
++	mutex_unlock(&ndev->phydev->lock);
++	return ret;
+ }
+ 
+ static void hsan_rx_arm(struct hsan_pie *priv, unsigned int slot)
+@@ -542,6 +594,8 @@
+ 		readl(pie + PIE_RX_CONTROL);
+ 	}
+ 
++	if (port->test_loopback)
++		hsan_gemac3_loopback(port, 0);
+ 	phy_stop(ndev->phydev);
+ 	writel(0, port->mac + MAC_ENABLE);
+ 	return 0;
+@@ -1220,7 +1274,8 @@
+ 		return test->napt_test_egress == egress ? 0 : -EBUSY;
+ 	if (egress != DP_CPU_PORT) {
+ 		port = test->pie->ports[egress - HBMB_LAN2];
+-		if (!port || !netif_running(port->ndev) || !netif_carrier_ok(port->ndev))
++		if (!port || !netif_running(port->ndev) ||
++		    (!netif_carrier_ok(port->ndev) && !READ_ONCE(port->test_loopback)))
+ 			return -ENETDOWN;
+ 	}
+ 	ret = hsan_napt_test_wait_idle(test);
+@@ -1386,6 +1441,7 @@
+ 	static const unsigned int ifc_indices[] = { 0, 1, STAGE1_IFC_INDEX };
+ 	struct hsan_stage1 *test = m->private;
+ 	void __iomem *stat = test->ifc + STAGE1_IFC_STATS + 16 * STAGE1_IFC_STAT_ID;
++	struct hsan_port *gemac3 = test->pie->ports[1];
+ 	unsigned int i, word, index;
+ 	u32 stat0, stat1, stat2, stat3;
+ 	u64 frames, octets;
+@@ -1420,6 +1476,12 @@
+ 	seq_printf(m, "IFC_STAT %u %08x %08x %08x %08x frames=%llu raw_octets=%llu\n",
+ 		   STAGE1_IFC_STAT_ID, stat0, stat1, stat2, stat3, frames, octets);
+ 	hsan_napt_test_show(m, test);
++	if (gemac3)
++		seq_printf(m, "GEMAC3_LOOP selected=%u ctrl=%08x mode=%08x enable=%08x tx_frames=%llu rx_frames=%llu\n",
++			   READ_ONCE(gemac3->test_loopback), readl(gemac3->mac + MAC_LOOPBACK),
++			   readl(gemac3->mac + MAC_MODE), readl(gemac3->mac + MAC_ENABLE),
++			   lo_hi_readq(gemac3->mac + MAC_MIB_TX_FRAMES),
++			   lo_hi_readq(gemac3->mac + MAC_MIB_RX_FRAMES));
+ 	mutex_unlock(&test->lock);
+ 	return 0;
+ }
+@@ -1431,6 +1493,7 @@
+ {
+ 	struct hsan_stage1 *test = file->private_data;
+ 	char line[32];
++	bool loop_cmd;
+ 	int ret;
+ 
+ 	if (!size || size >= sizeof(line))
+@@ -1439,8 +1502,32 @@
+ 		return -EFAULT;
+ 	line[size] = '\0';
+ 
++	loop_cmd = str_has_prefix(line, "gemac3-loop-");
++	if (loop_cmd)
++		rtnl_lock();
+ 	mutex_lock(&test->lock);
+-	if (sysfs_streq(line, "napt-init"))
++	if (loop_cmd) {
++		struct hsan_port *port = test->pie->ports[1];
++		u32 mode;
++
++		if (sysfs_streq(line, "gemac3-loop-1"))
++			mode = BIT(0);
++		else if (sysfs_streq(line, "gemac3-loop-2"))
++			mode = BIT(2);
++		else if (sysfs_streq(line, "gemac3-loop-off"))
++			mode = 0;
++		else
++			mode = U32_MAX;
++		if (mode == U32_MAX)
++			ret = -EINVAL;
++		else if (!port)
++			ret = -ENODEV;
++		else if (test->napt_test_slot_valid ||
++			 test->napt_test_state == HSAN_NAPT_TEST_UNCERTAIN)
++			ret = -EBUSY;
++		else
++			ret = hsan_gemac3_loopback(port, mode);
++	} else if (sysfs_streq(line, "napt-init"))
+ 		ret = hsan_stage1_init_napt(test);
+ 	else if (sysfs_streq(line, "napt-engine-init"))
+ 		ret = hsan_napt_test_engine_init(test);
+@@ -1464,6 +1551,8 @@
+ 	if (str_has_prefix(line, "napt-"))
+ 		test->napt_test_error = ret;
+ 	mutex_unlock(&test->lock);
++	if (loop_cmd)
++		rtnl_unlock();
+ 	if (ret)
+ 		return ret;
+ 	return size;

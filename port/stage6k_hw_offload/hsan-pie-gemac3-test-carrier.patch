@@ -1,0 +1,24 @@
+--- a/drivers/net/ethernet/hisilicon/hsan-pie.c
++++ b/drivers/net/ethernet/hisilicon/hsan-pie.c
+@@ -270,14 +270,19 @@
+ 	writel(1, mac + MAC_MODE_CHANGE);
+ 	writel(mode, mac + MAC_MODE);
+ 	writel(loop, mac + MAC_LOOPBACK);
+ 	writel(0, mac + MAC_MODE_CHANGE);
+ 	WRITE_ONCE(port->test_loopback, value);
+-	if (value)
++	if (value) {
+ 		writel(1, mac + MAC_ENABLE);
+-	else if (ndev->phydev->link)
++		/* Expose the test MAC service to the packet socket without a link partner. */
++		netif_carrier_on(ndev);
++	} else if (ndev->phydev->link) {
+ 		hsan_adjust_link(ndev);
++	} else {
++		netif_carrier_off(ndev);
++	}
+ 	if (readl(mac + MAC_LOOPBACK) != loop)
+ 		ret = -EIO;
+ out:
+ 	mutex_unlock(&ndev->phydev->lock);
+ 	return ret;

@@ -1,0 +1,205 @@
+--- a/drivers/net/ethernet/hisilicon/hsan-pie.c
++++ b/drivers/net/ethernet/hisilicon/hsan-pie.c
+@@ -855,7 +855,8 @@
+ 	u8 napt_test_nhp_ready;
+ 	u8 napt_engine_init_completed;
+ 	bool napt_test_slot_valid;
+-	bool napt_test_common_ready;
++	u8 napt_test_l3if_ready;
++	bool napt_lookup_initialized;
+ };
+ 
+ static int hsan_stage1_init_napt(struct hsan_stage1 *test)
+@@ -974,6 +975,12 @@
+ /* Stage 6j one-flow IPv4 NAPT experiment. Caller holds test->lock. */
+ #define NAPT_TEST_ENGINE_CMD	0x060
+ #define NAPT_TEST_ENGINE_BUSY	BIT(0)
++#define NAPT_TEST_CONFIG_64	0x064
++#define NAPT_TEST_CONFIG_70	0x070
++#define NAPT_TEST_CONFIG_70_KEEP	0xbccce0c0
++#define NAPT_TEST_CONFIG_70_STOCK	0x40111d38
++#define NAPT_TEST_CONFIG_168	0x168
++#define NAPT_TEST_CONFIG_170	0x170
+ #define NAPT_TEST_CMD_INSERT	0x08c
+ #define NAPT_TEST_INSERT_BUSY	BIT(24)
+ #define NAPT_TEST_INSERT_OK	BIT(21)
+@@ -991,11 +998,14 @@
+ #define NAPT_TEST_L3IF_MAC	0x2000
+ #define NAPT_TEST_L3IF_POLICY	0x3000
+ #define NAPT_TEST_L3IF_ID	29
++#define NAPT_TEST_L3IF_NAT_ID	30
+ 
+ #define NAPT_TEST_SRC_IP	0xc0000202 /* 192.0.2.2 */
+ #define NAPT_TEST_DST_IP	0xc6336402 /* 198.51.100.2 */
+ #define NAPT_TEST_SRC_PORT	41000
+ #define NAPT_TEST_DST_PORT	41001
++#define NAPT_TEST_NEW_DST_IP	0xc6336403 /* 198.51.100.3 */
++#define NAPT_TEST_NEW_DST_PORT	41002
+ #define NAPT_TEST_MAC_PREFIX	0x0200
+ #define NAPT_TEST_DST_MAC_LOW	0x00060802
+ #define NAPT_TEST_SRC_MAC_LOW	0x00060803
+@@ -1065,22 +1075,25 @@
+ {
+ 	const u8 egress = hsan_napt_test_egress[path].port;
+ 	const u8 nhp_id = hsan_napt_test_egress[path].nhp;
++	const bool dnat = egress == HBMB_LAN1;
++	const u8 l3if_id = dnat ? NAPT_TEST_L3IF_NAT_ID : NAPT_TEST_L3IF_ID;
+ 	const u32 nhp[] = {
+-		0, NAPT_TEST_DST_MAC_LOW,
+-		NAPT_TEST_MAC_PREFIX | BIT(17) | FIELD_PREP(GENMASK(24, 20), egress) | BIT(25),
++		dnat ? NAPT_TEST_NEW_DST_IP : 0, NAPT_TEST_DST_MAC_LOW,
++		NAPT_TEST_MAC_PREFIX | BIT(17) | FIELD_PREP(GENMASK(24, 20), egress) |
++		BIT(25) | (dnat ? BIT(16) : 0),
+ 		BIT(3),
+ 	};
+ 	const u32 l3if_mac[] = {
+ 		0, NAPT_TEST_SRC_MAC_LOW, NAPT_TEST_MAC_PREFIX | BIT(17), 0,
+ 	};
+ 	const u32 l3if_policy[] = {
+-		0, BIT(19) | BIT(18) | BIT(12) | 1500, 0, 0,
++		dnat ? BIT(7) : 0, BIT(19) | BIT(18) | BIT(12) | 1500, 0, 0,
+ 	};
+ 	int ret;
+ 
+-	if (!test->napt_test_common_ready) {
+-		void __iomem *mac = test->napt_pub + NAPT_TEST_L3IF_MAC + 16 * NAPT_TEST_L3IF_ID;
+-		void __iomem *policy = test->napt_pub + NAPT_TEST_L3IF_POLICY + 16 * NAPT_TEST_L3IF_ID;
++	if (!(test->napt_test_l3if_ready & BIT(dnat))) {
++		void __iomem *mac = test->napt_pub + NAPT_TEST_L3IF_MAC + 16 * l3if_id;
++		void __iomem *policy = test->napt_pub + NAPT_TEST_L3IF_POLICY + 16 * l3if_id;
+ 		u32 actual[4];
+ 
+ 		if (!hsan_napt_test_row_empty(mac) || !hsan_napt_test_row_empty(policy))
+@@ -1103,7 +1116,7 @@
+ 			actual[2] = l3if_policy[2];
+ 		if (memcmp(actual, l3if_policy, sizeof(actual)))
+ 			return -EIO;
+-		test->napt_test_common_ready = true;
++		test->napt_test_l3if_ready |= BIT(dnat);
+ 	}
+ 	if (test->napt_test_nhp_ready & BIT(path))
+ 		return 0;
+@@ -1186,15 +1199,76 @@
+ 	return ret;
+ }
+ 
++/* Non-age configuration from hi_pfe_napt_init(), .text 0x7834-0x7894. */
++static int hsan_napt_test_lookup_init(struct hsan_stage1 *test)
++{
++	static const struct {
++		u16 reg;
++		u32 value;
++	} stock[] = {
++		{ NAPT_TEST_CONFIG_64, 1 },
++		{ NAPT_TEST_CONFIG_168, 0x00010000 },
++		{ NAPT_TEST_CONFIG_170, 0x26 },
++	};
++	u32 cfg70, value;
++	unsigned int i;
++	int ret;
++
++	lockdep_assert_held(&test->lock);
++	if (!test->napt_pub)
++		return -EOPNOTSUPP;
++	if (test->napt_fault)
++		return -EIO;
++	if (!test->napt_initialized)
++		return -EAGAIN;
++	if (test->napt_test_state != HSAN_NAPT_TEST_PRISTINE ||
++	    test->ifc_state != HSAN_STAGE1_IFC_PRISTINE)
++		return -EBUSY;
++	if (test->napt_lookup_initialized)
++		return 0;
++
++	ret = hsan_napt_test_wait_idle(test);
++	if (ret)
++		return ret;
++	ret = readl_poll_timeout(test->napt + NAPT_TEST_ENGINE_CMD, value,
++				 !(value & NAPT_TEST_ENGINE_BUSY), 1, 1000);
++	if (ret)
++		return ret;
++
++	cfg70 = readl(test->napt + NAPT_TEST_CONFIG_70);
++	cfg70 = (cfg70 & NAPT_TEST_CONFIG_70_KEEP) | NAPT_TEST_CONFIG_70_STOCK;
++	writel(cfg70, test->napt + NAPT_TEST_CONFIG_70);
++	for (i = 0; i < ARRAY_SIZE(stock); i++)
++		writel(stock[i].value, test->napt + stock[i].reg);
++
++	if (readl(test->napt + NAPT_TEST_CONFIG_70) != cfg70)
++		goto fault;
++	for (i = 0; i < ARRAY_SIZE(stock); i++) {
++		if (readl(test->napt + stock[i].reg) != stock[i].value)
++			goto fault;
++	}
++	test->napt_lookup_initialized = true;
++	return 0;
++
++fault:
++	test->napt_fault = true;
++	test->napt_test_state = HSAN_NAPT_TEST_UNCERTAIN;
++	return -EIO;
++}
++
+ static int hsan_napt_test_insert(struct hsan_stage1 *test, unsigned int path)
+ {
+ 	const u8 egress = hsan_napt_test_egress[path].port;
+ 	const u8 nhp = hsan_napt_test_egress[path].nhp;
++	const bool dnat = egress == HBMB_LAN1;
++	const u8 l3if_id = dnat ? NAPT_TEST_L3IF_NAT_ID : NAPT_TEST_L3IF_ID;
+ 	const u32 words[19] = {
+ 		[0] = BIT(8) | BIT(16),
+-		[1] = FIELD_PREP(GENMASK(30, 26), NAPT_TEST_L3IF_ID) |
+-		      FIELD_PREP(GENMASK(25, 17), nhp),
+-		[2] = FIELD_PREP(GENMASK(31, 27), HBMB_LAN2) | BIT(26) | BIT(8) | BIT(2),
++		[1] = FIELD_PREP(GENMASK(30, 26), l3if_id) |
++		      FIELD_PREP(GENMASK(25, 17), nhp) |
++		      (dnat ? FIELD_PREP(GENMASK(16, 1), NAPT_TEST_NEW_DST_PORT) | BIT(0) : 0),
++		[2] = FIELD_PREP(GENMASK(31, 27), HBMB_LAN2) | BIT(26) | BIT(8) | BIT(2) |
++		      (dnat ? BIT(12) : 0),
+ 		[3] = FIELD_PREP(GENMASK(31, 16), NAPT_TEST_DST_PORT) | NAPT_TEST_SRC_PORT,
+ 		[4] = NAPT_TEST_SRC_IP,
+ 		[8] = NAPT_TEST_DST_IP,
+@@ -1332,7 +1406,10 @@
+ 		[HSAN_NAPT_TEST_REMOVED] = "removed",
+ 		[HSAN_NAPT_TEST_UNCERTAIN] = "uncertain",
+ 	};
+-	static const u16 regs[] = { 0x054, 0x060, 0x064, 0x070, 0x08c, 0x090, 0x0d4, 0x0dc };
++	static const u16 regs[] = {
++		0x054, 0x060, NAPT_TEST_CONFIG_64, NAPT_TEST_CONFIG_70, 0x08c, 0x090,
++		0x0d4, 0x0dc, NAPT_TEST_CONFIG_168, NAPT_TEST_CONFIG_170,
++	};
+ 	u32 words[4];
+ 	u64 octets;
+ 	unsigned int i;
+@@ -1346,6 +1423,7 @@
+ 	seq_printf(m, "NAPT_TEST_LAST_ERRNO %d\n", test->napt_test_error);
+ 	seq_printf(m, "NAPT_TEST_ENGINE_INIT completed=%u fault=%u\n",
+ 		   test->napt_engine_init_completed, test->napt_fault);
++	seq_printf(m, "NAPT_TEST_LOOKUP_INIT complete=%u\n", test->napt_lookup_initialized);
+ 	for (i = 0; i < ARRAY_SIZE(regs); i++)
+ 		seq_printf(m, "NAPT_TEST_REG %03x %08x\n", regs[i],
+ 			   readl(test->napt + regs[i]));
+@@ -1373,6 +1451,14 @@
+ 			       words);
+ 	seq_printf(m, "NAPT_TEST_L3IF_POLICY %u %08x %08x %08x %08x\n",
+ 		   NAPT_TEST_L3IF_ID, words[0], words[1], words[2], words[3]);
++	hsan_napt_test_read_row(test->napt_pub + NAPT_TEST_L3IF_MAC +
++			       16 * NAPT_TEST_L3IF_NAT_ID, words);
++	seq_printf(m, "NAPT_TEST_L3IF_MAC %u %08x %08x %08x %08x\n",
++		   NAPT_TEST_L3IF_NAT_ID, words[0], words[1], words[2], words[3]);
++	hsan_napt_test_read_row(test->napt_pub + NAPT_TEST_L3IF_POLICY +
++			       16 * NAPT_TEST_L3IF_NAT_ID, words);
++	seq_printf(m, "NAPT_TEST_L3IF_POLICY %u %08x %08x %08x %08x\n",
++		   NAPT_TEST_L3IF_NAT_ID, words[0], words[1], words[2], words[3]);
+ }
+ 
+ static int hsan_stage1_status_show(struct seq_file *m, void *data)
+@@ -1444,6 +1530,8 @@
+ 		ret = hsan_stage1_init_napt(test);
+ 	else if (sysfs_streq(line, "napt-engine-init"))
+ 		ret = hsan_napt_test_engine_init(test);
++	else if (sysfs_streq(line, "napt-lookup-init"))
++		ret = hsan_napt_test_lookup_init(test);
+ 	else if (sysfs_streq(line, "napt-install"))
+ 		ret = hsan_napt_test_insert(test, 0);
+ 	else if (sysfs_streq(line, "napt-install-cpu"))

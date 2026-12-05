@@ -1,0 +1,399 @@
+--- a/drivers/net/ethernet/hisilicon/hsan-pie.c
++++ b/drivers/net/ethernet/hisilicon/hsan-pie.c
+@@ -14,6 +14,7 @@
+ #include <linux/io.h>
+ #include <linux/io-64-nonatomic-lo-hi.h>
+ #include <linux/if_vlan.h>
++#include <linux/in.h>
+ #include <linux/iopoll.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+@@ -826,14 +827,30 @@
+ 	HSAN_STAGE1_IFC_UNCERTAIN,
+ };
+ 
++enum hsan_napt_test_state {
++	HSAN_NAPT_TEST_PRISTINE,
++	HSAN_NAPT_TEST_ACTIVE,
++	HSAN_NAPT_TEST_REMOVED,
++	HSAN_NAPT_TEST_UNCERTAIN,
++};
++
+ struct hsan_stage1 {
+ 	struct mutex lock;
+ 	void __iomem *ifc;
+ 	void __iomem *napt;
++	void __iomem *napt_pub;
++	struct hsan_pie *pie;
+ 	phys_addr_t flow_start;
+ 	enum hsan_stage1_ifc_state ifc_state;
+ 	bool napt_initialized;
+ 	bool napt_fault;
++	enum hsan_napt_test_state napt_test_state;
++	u32 napt_test_result;
++	u32 napt_test_slot;
++	u8 napt_test_egress;
++	u8 napt_test_nhp_ready;
++	bool napt_test_slot_valid;
++	bool napt_test_common_ready;
+ };
+ 
+ static int hsan_stage1_init_napt(struct hsan_stage1 *test)
+@@ -938,6 +955,292 @@
+ 	return ret;
+ }
+ 
++/* Stage 6j one-flow IPv4 NAPT experiment. Caller holds test->lock. */
++#define NAPT_TEST_CMD_INSERT	0x08c
++#define NAPT_TEST_INSERT_BUSY	BIT(24)
++#define NAPT_TEST_INSERT_OK	BIT(21)
++#define NAPT_TEST_RESULT	0x090
++#define NAPT_TEST_CMD_ERASE	0x0d4
++#define NAPT_TEST_ERASE_BUSY	BIT(31)
++#define NAPT_TEST_ERASE_WRITE	BIT(30)
++#define NAPT_TEST_ERASE_ERROR	BIT(29)
++#define NAPT_TEST_SLOT		GENMASK(20, 0)
++#define NAPT_TEST_STAT_BASE	0x40000
++#define NAPT_TEST_STAT_ID	126
++
++/* Offsets relative to the Stage 6j PUB action resource. */
++#define NAPT_TEST_NHP_BASE	0x0000
++#define NAPT_TEST_L3IF_MAC	0x2000
++#define NAPT_TEST_L3IF_POLICY	0x3000
++#define NAPT_TEST_L3IF_ID	29
++
++#define NAPT_TEST_SRC_IP	0xc0000202 /* 192.0.2.2 */
++#define NAPT_TEST_DST_IP	0xc6336402 /* 198.51.100.2 */
++#define NAPT_TEST_SRC_PORT	41000
++#define NAPT_TEST_DST_PORT	41001
++#define NAPT_TEST_MAC_PREFIX	0x0200
++#define NAPT_TEST_DST_MAC_LOW	0x00060802
++#define NAPT_TEST_SRC_MAC_LOW	0x00060803
++
++static const struct {
++	u8 port;
++	u8 nhp;
++} hsan_napt_test_egress[] = {
++	{ HBMB_LAN2, 27 },
++	{ DP_CPU_PORT, 28 },
++	{ HBMB_LAN1, 29 },
++};
++
++static const struct {
++	u16 reg;
++	u8 word;
++} hsan_napt_test_staging[] = {
++	{ 0x0a8, 1 }, { 0x0b0, 3 }, { 0x0ac, 2 },
++	{ 0x0b4, 4 }, { 0x0b8, 5 }, { 0x0bc, 6 }, { 0x0c0, 7 },
++	{ 0x0c4, 8 }, { 0x0c8, 9 }, { 0x0cc, 10 }, { 0x0d0, 11 },
++	{ 0x2d8, 12 }, { 0x2d4, 13 }, { 0x2dc, 14 }, { 0x2e0, 15 },
++	{ 0x2e4, 16 }, { 0x2e8, 17 }, { 0x2ec, 18 },
++};
++
++static void hsan_napt_test_read_row(void __iomem *address, u32 words[4])
++{
++	unsigned int i;
++
++	for (i = 0; i < 4; i++)
++		words[i] = readl(address + sizeof(*words) * i);
++}
++
++static int hsan_napt_test_write_action(void __iomem *address, const u32 words[4])
++{
++	const u32 empty[4] = {};
++	u32 old[4], actual[4];
++	unsigned int i;
++
++	hsan_napt_test_read_row(address, old);
++	if (memcmp(old, empty, sizeof(old)))
++		return -EBUSY;
++	for (i = 4; i > 0; i--)
++		writel(words[i - 1], address + sizeof(*words) * (i - 1));
++	hsan_napt_test_read_row(address, actual);
++
++	/* The NHP SRAM's known live readback carries another bit 26. */
++	if ((words[2] & BIT(25)) && actual[2] == (words[2] | BIT(26)))
++		actual[2] &= ~BIT(26);
++	return memcmp(actual, words, sizeof(actual)) ? -EIO : 0;
++}
++
++static int hsan_napt_test_prepare_actions(struct hsan_stage1 *test,
++					 unsigned int path)
++{
++	const u8 egress = hsan_napt_test_egress[path].port;
++	const u8 nhp_id = hsan_napt_test_egress[path].nhp;
++	const u32 nhp[] = {
++		0, NAPT_TEST_DST_MAC_LOW,
++		NAPT_TEST_MAC_PREFIX | BIT(17) | FIELD_PREP(GENMASK(24, 20), egress) | BIT(25),
++		BIT(3),
++	};
++	const u32 l3if_mac[] = {
++		0, NAPT_TEST_SRC_MAC_LOW, NAPT_TEST_MAC_PREFIX | BIT(17), 0,
++	};
++	const u32 l3if_policy[] = {
++		0, BIT(19) | BIT(18) | BIT(12) | 1500, 0, 0,
++	};
++	void __iomem *stat = test->napt + NAPT_TEST_STAT_BASE + 16 * NAPT_TEST_STAT_ID;
++	unsigned int i;
++	int ret;
++
++	if (!test->napt_test_common_ready) {
++		ret = hsan_napt_test_write_action(test->napt_pub + NAPT_TEST_L3IF_MAC +
++						 16 * NAPT_TEST_L3IF_ID, l3if_mac);
++		if (ret)
++			return ret;
++		ret = hsan_napt_test_write_action(test->napt_pub + NAPT_TEST_L3IF_POLICY +
++						 16 * NAPT_TEST_L3IF_ID, l3if_policy);
++		if (ret)
++			return ret;
++		for (i = 4; i > 0; i--)
++			writel(0, stat + 4 * (i - 1));
++		test->napt_test_common_ready = true;
++	}
++	if (test->napt_test_nhp_ready & BIT(path))
++		return 0;
++
++	ret = hsan_napt_test_write_action(test->napt_pub + NAPT_TEST_NHP_BASE +
++					 16 * nhp_id, nhp);
++	if (!ret)
++		test->napt_test_nhp_ready |= BIT(path);
++	return ret;
++}
++
++static int hsan_napt_test_wait_idle(struct hsan_stage1 *test)
++{
++	u32 value;
++	int ret;
++
++	ret = readl_poll_timeout(test->napt + NAPT_TEST_CMD_INSERT, value,
++				 !(value & NAPT_TEST_INSERT_BUSY), 1, 1000);
++	if (ret)
++		return ret;
++	return readl_poll_timeout(test->napt + NAPT_TEST_CMD_ERASE, value,
++				  !(value & NAPT_TEST_ERASE_BUSY), 1, 1000);
++}
++
++static int hsan_napt_test_insert(struct hsan_stage1 *test, unsigned int path)
++{
++	const u8 egress = hsan_napt_test_egress[path].port;
++	const u8 nhp = hsan_napt_test_egress[path].nhp;
++	const u32 words[19] = {
++		[0] = BIT(8) | BIT(16),
++		[1] = FIELD_PREP(GENMASK(30, 26), NAPT_TEST_L3IF_ID) |
++		      FIELD_PREP(GENMASK(25, 17), nhp),
++		[2] = FIELD_PREP(GENMASK(31, 27), HBMB_LAN2) | BIT(26) | BIT(8) | BIT(2),
++		[3] = FIELD_PREP(GENMASK(31, 16), NAPT_TEST_DST_PORT) | NAPT_TEST_SRC_PORT,
++		[4] = NAPT_TEST_SRC_IP,
++		[8] = NAPT_TEST_DST_IP,
++		[12] = (IPPROTO_UDP << 8) | 3,
++		[13] = NAPT_TEST_STAT_ID,
++	};
++	unsigned int i;
++	struct hsan_port *port;
++	u32 value;
++	int ret;
++
++	if (!test->napt_pub)
++		return -EOPNOTSUPP;
++	if (!test->napt_initialized || test->napt_fault)
++		return -EAGAIN;
++	if (test->ifc_state == HSAN_STAGE1_IFC_UNCERTAIN ||
++	    test->napt_test_state == HSAN_NAPT_TEST_UNCERTAIN)
++		return -EIO;
++	if (test->napt_test_state == HSAN_NAPT_TEST_ACTIVE)
++		return test->napt_test_egress == egress ? 0 : -EBUSY;
++	if (egress != DP_CPU_PORT) {
++		port = test->pie->ports[egress - HBMB_LAN2];
++		if (!port || !netif_running(port->ndev) || !netif_carrier_ok(port->ndev))
++			return -ENETDOWN;
++	}
++	ret = hsan_napt_test_wait_idle(test);
++	if (ret)
++		return ret;
++
++	test->napt_test_egress = egress;
++	ret = hsan_napt_test_prepare_actions(test, path);
++	if (ret)
++		goto uncertain;
++
++	for (i = 0; i < ARRAY_SIZE(hsan_napt_test_staging); i++)
++		writel(words[hsan_napt_test_staging[i].word],
++		       test->napt + hsan_napt_test_staging[i].reg);
++
++	writel(words[0] | NAPT_TEST_INSERT_BUSY | BIT(0),
++	       test->napt + NAPT_TEST_CMD_INSERT);
++	ret = readl_poll_timeout(test->napt + NAPT_TEST_CMD_INSERT, value,
++				 !(value & NAPT_TEST_INSERT_BUSY), 1, 10000);
++	if (ret)
++		goto uncertain;
++	value = readl(test->napt + NAPT_TEST_RESULT);
++	test->napt_test_result = value;
++	if (!(value & NAPT_TEST_INSERT_OK)) {
++		ret = -EIO;
++		goto uncertain;
++	}
++	test->napt_test_slot = FIELD_GET(NAPT_TEST_SLOT, value);
++	test->napt_test_slot_valid = true;
++	test->napt_test_state = HSAN_NAPT_TEST_ACTIVE;
++	return 0;
++
++uncertain:
++	test->napt_test_state = HSAN_NAPT_TEST_UNCERTAIN;
++	return ret;
++}
++
++static int hsan_napt_test_remove(struct hsan_stage1 *test)
++{
++	unsigned int offset;
++	int ifc_ret, ret;
++	u32 value;
++
++	if (!test->napt_pub)
++		return -EOPNOTSUPP;
++	ifc_ret = hsan_stage1_set_ifc(test, false);
++	if (test->napt_test_state == HSAN_NAPT_TEST_UNCERTAIN)
++		return -EIO;
++	if (!test->napt_test_slot_valid)
++		return ifc_ret;
++
++	ret = hsan_napt_test_wait_idle(test);
++	if (ret)
++		goto uncertain;
++	for (offset = 0x104; offset <= 0x12c; offset += 4)
++		writel(0, test->napt + offset);
++	writel(0, test->napt + 0x180);
++	for (offset = 0x280; offset <= 0x294; offset += 4)
++		writel(0, test->napt + offset);
++	writel(test->napt_test_slot | NAPT_TEST_ERASE_BUSY | NAPT_TEST_ERASE_WRITE,
++	       test->napt + NAPT_TEST_CMD_ERASE);
++	ret = readl_poll_timeout(test->napt + NAPT_TEST_CMD_ERASE, value,
++				 !(value & NAPT_TEST_ERASE_BUSY), 1, 10000);
++	if (ret)
++		goto uncertain;
++	if (value & NAPT_TEST_ERASE_ERROR) {
++		ret = -EIO;
++		goto uncertain;
++	}
++	test->napt_test_slot_valid = false;
++	test->napt_test_state = HSAN_NAPT_TEST_REMOVED;
++	return ifc_ret;
++
++uncertain:
++	test->napt_test_state = HSAN_NAPT_TEST_UNCERTAIN;
++	return ret;
++}
++
++static void hsan_napt_test_show(struct seq_file *m, struct hsan_stage1 *test)
++{
++	static const char * const names[] = {
++		[HSAN_NAPT_TEST_PRISTINE] = "pristine",
++		[HSAN_NAPT_TEST_ACTIVE] = "active",
++		[HSAN_NAPT_TEST_REMOVED] = "removed",
++		[HSAN_NAPT_TEST_UNCERTAIN] = "uncertain",
++	};
++	static const u16 regs[] = { 0x054, 0x060, 0x064, 0x070, 0x08c, 0x090, 0x0d4, 0x0dc };
++	u32 words[4];
++	u64 octets;
++	unsigned int i;
++
++	if (!test->napt_pub)
++		return;
++
++	seq_printf(m, "napt_test_state=%s slot_valid=%u slot=0x%05x egress=%u result=%08x\n",
++		   names[test->napt_test_state], test->napt_test_slot_valid,
++		   test->napt_test_slot, test->napt_test_egress, test->napt_test_result);
++	for (i = 0; i < ARRAY_SIZE(regs); i++)
++		seq_printf(m, "NAPT_TEST_REG %03x %08x\n", regs[i],
++			   readl(test->napt + regs[i]));
++	hsan_napt_test_read_row(test->napt + NAPT_TEST_STAT_BASE + 16 * NAPT_TEST_STAT_ID,
++			       words);
++	octets = ((u64)(words[2] & 0xff) << 32) | words[1];
++	seq_printf(m, "NAPT_STAT %u %08x %08x %08x %08x frames=%u raw_octets=%llu\n",
++		   NAPT_TEST_STAT_ID, words[0], words[1], words[2], words[3],
++		   words[0], octets);
++
++	for (i = 0; i < ARRAY_SIZE(hsan_napt_test_egress); i++) {
++		u8 nhp = hsan_napt_test_egress[i].nhp;
++
++		hsan_napt_test_read_row(test->napt_pub + NAPT_TEST_NHP_BASE + 16 * nhp, words);
++		seq_printf(m, "NAPT_TEST_NHP %u %08x %08x %08x %08x\n",
++			   nhp, words[0], words[1], words[2], words[3]);
++	}
++	hsan_napt_test_read_row(test->napt_pub + NAPT_TEST_L3IF_MAC + 16 * NAPT_TEST_L3IF_ID,
++			       words);
++	seq_printf(m, "NAPT_TEST_L3IF_MAC %u %08x %08x %08x %08x\n",
++		   NAPT_TEST_L3IF_ID, words[0], words[1], words[2], words[3]);
++	hsan_napt_test_read_row(test->napt_pub + NAPT_TEST_L3IF_POLICY + 16 * NAPT_TEST_L3IF_ID,
++			       words);
++	seq_printf(m, "NAPT_TEST_L3IF_POLICY %u %08x %08x %08x %08x\n",
++		   NAPT_TEST_L3IF_ID, words[0], words[1], words[2], words[3]);
++}
++
+ static int hsan_stage1_status_show(struct seq_file *m, void *data)
+ {
+ 	static const char * const state[] = {
+@@ -982,6 +1285,7 @@
+ 	octets = ((u64)(stat2 & 0xfffff) << 28) | (stat1 >> 4);
+ 	seq_printf(m, "IFC_STAT %u %08x %08x %08x %08x frames=%llu raw_octets=%llu\n",
+ 		   STAGE1_IFC_STAT_ID, stat0, stat1, stat2, stat3, frames, octets);
++	hsan_napt_test_show(m, test);
+ 	mutex_unlock(&test->lock);
+ 	return 0;
+ }
+@@ -1004,6 +1308,14 @@
+ 	mutex_lock(&test->lock);
+ 	if (sysfs_streq(line, "napt-init"))
+ 		ret = hsan_stage1_init_napt(test);
++	else if (sysfs_streq(line, "napt-install"))
++		ret = hsan_napt_test_insert(test, 0);
++	else if (sysfs_streq(line, "napt-install-cpu"))
++		ret = hsan_napt_test_insert(test, 1);
++	else if (sysfs_streq(line, "napt-install-lan1"))
++		ret = hsan_napt_test_insert(test, 2);
++	else if (sysfs_streq(line, "napt-remove"))
++		ret = hsan_napt_test_remove(test);
+ 	else if (sysfs_streq(line, "ifc-install"))
+ 		ret = hsan_stage1_set_ifc(test, true);
+ 	else if (sysfs_streq(line, "ifc-remove"))
+@@ -1027,11 +1339,11 @@
+ 	debugfs_remove(data);
+ }
+ 
+-static void hsan_stage1_debugfs_init(struct platform_device *pdev, void __iomem *ifc)
++static void hsan_stage1_debugfs_init(struct platform_device *pdev, struct hsan_pie *priv)
+ {
+ 	struct device *dev = &pdev->dev;
+ 	struct device_node *region;
+-	struct resource *ifc_regs, flow;
++	struct resource *ifc_regs, *napt_regs, *pub_regs, flow;
+ 	struct hsan_stage1 *test;
+ 	struct dentry *root;
+ 	int index, ret;
+@@ -1062,7 +1374,17 @@
+ 	test->napt = devm_platform_ioremap_resource_byname(pdev, "napt");
+ 	if (IS_ERR(test->napt))
+ 		return;
+-	test->ifc = ifc;
++	napt_regs = platform_get_resource_byname(pdev, IORESOURCE_MEM, "napt");
++	pub_regs = platform_get_resource_byname(pdev, IORESOURCE_MEM, "napt-actions");
++	if (pub_regs && napt_regs &&
++	    resource_size(napt_regs) >= NAPT_TEST_STAT_BASE + 16 * (NAPT_TEST_STAT_ID + 1) &&
++	    resource_size(pub_regs) >= NAPT_TEST_L3IF_POLICY + 16 * (NAPT_TEST_L3IF_ID + 1)) {
++		test->napt_pub = devm_ioremap_resource(dev, pub_regs);
++		if (IS_ERR(test->napt_pub))
++			test->napt_pub = NULL;
++	}
++	test->pie = priv;
++	test->ifc = priv->ifc;
+ 	test->flow_start = flow.start;
+ 	mutex_init(&test->lock);
+ 	root = debugfs_create_dir("hsan-pie-stage1", NULL);
+@@ -1347,7 +1669,7 @@
+ 	ret = devm_register_netdev(dev, lan2);
+ 	if (ret)
+ 		return ret;
+-	hsan_stage1_debugfs_init(pdev, priv->ifc);
++	hsan_stage1_debugfs_init(pdev, priv);
+ 	return 0;
+ }
+ 

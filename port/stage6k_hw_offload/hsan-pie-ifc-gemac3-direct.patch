@@ -1,0 +1,82 @@
+--- a/drivers/net/ethernet/hisilicon/hsan-pie.c
++++ b/drivers/net/ethernet/hisilicon/hsan-pie.c
+@@ -872,6 +872,8 @@
+ #define STAGE1_IFC_FWD_IP	(7 << 10)
+ /* hi_lsw_pfe:sub_0() stores fwd_cmd_pri in action word 2 bits 31:30. */
+ #define STAGE1_IFC_FWD_PRIORITY	GENMASK(31, 30)
++/* The mainline CPU TX IFC action uses opcode 4 and an egress bitmap. */
++#define STAGE1_IFC_FWD_GEMAC3	((BIT(HBMB_LAN1) << 16) | (4 << 10))
+ #define STAGE1_IFC_CPU_TRAP	0x00100800
+ 
+ static const struct {
+@@ -1020,7 +1022,8 @@
+ 			return -EIO;
+ 		for (i = 0; i < ARRAY_SIZE(old_stat); i++)
+ 			old_stat[i] = readl(stat + 4 * i);
+-		if (first_word == STAGE1_IFC_FWD_IP && memchr_inv(old_stat, 0, sizeof(old_stat)))
++		if ((first_word == STAGE1_IFC_FWD_IP || first_word == STAGE1_IFC_FWD_GEMAC3) &&
++		    memchr_inv(old_stat, 0, sizeof(old_stat)))
+ 			return -EBUSY;
+ 		writel(0, stat + 12);
+ 		writel(STAGE1_IFC_STAT_VALID, stat + 8);
+@@ -1084,6 +1087,17 @@
+ 	    test->napt_test_egress != HBMB_LAN1)
+ 		return -EAGAIN;
+ 	return hsan_stage1_set_ifc_action(test, true, STAGE1_IFC_FWD_IP, fwd_priority);
++}
++
++static int hsan_stage1_set_gemac3_ifc(struct hsan_stage1 *test)
++{
++	struct hsan_port *port = test->pie->ports[1];
++
++	if (!port || !netif_running(port->ndev) || !READ_ONCE(port->test_loopback))
++		return -ENETDOWN;
++	if (test->napt_test_slot_valid || test->napt_test_state == HSAN_NAPT_TEST_UNCERTAIN)
++		return -EBUSY;
++	return hsan_stage1_set_ifc_action(test, true, STAGE1_IFC_FWD_GEMAC3, 3);
+ }
+ 
+ /* Stage 6j one-flow IPv4 NAPT experiment. Caller holds test->lock. */
+@@ -1479,6 +1493,9 @@
+ 		return -EIO;
+ 	if (!test->napt_initialized)
+ 		return -EAGAIN;
++	if (test->ifc_state == HSAN_STAGE1_IFC_ACTIVE &&
++	    test->ifc_action_first == STAGE1_IFC_FWD_GEMAC3)
++		return -EBUSY;
+ 	if (test->ifc_state == HSAN_STAGE1_IFC_UNCERTAIN ||
+ 	    test->napt_test_state == HSAN_NAPT_TEST_UNCERTAIN ||
+ 	    test->napt_pa_state == HSAN_NAPT_PA_UNCERTAIN)
+@@ -1598,6 +1615,11 @@
+ 	seq_printf(m, "NAPT_PIPE ifc_to_napt=%u ifc_in=%u ifc_tocpu=%u ifc_rt=%u",
+ 		   readl(test->ifc + 0x1024), readl(test->ifc + 0x1000),
+ 		   readl(test->ifc + 0x1014), readl(test->ifc + 0x1028));
++	/* IFC hit/multi-hit/miss and explicit-send in the original PFE diagnostics. */
++	seq_printf(m, " ifc_hit=%u ifc_mhit=%u ifc_unhit=%u ifc_cpycpu=%u ifc_spec_send=%u",
++		   readl(test->ifc + 0x1008), readl(test->ifc + 0x100c),
++		   readl(test->ifc + 0x1010), readl(test->ifc + 0x101c),
++		   readl(test->ifc + 0x1020));
+ 	for (i = 0; i < ARRAY_SIZE(counters); i++)
+ 		seq_printf(m, " %s=%u", counters[i].name, readl(test->napt + counters[i].reg));
+ 	seq_putc(m, '\n');
+@@ -1807,7 +1829,10 @@
+ 		else if (!port)
+ 			ret = -ENODEV;
+ 		else if (test->napt_test_slot_valid ||
+-			 test->napt_test_state == HSAN_NAPT_TEST_UNCERTAIN)
++			 test->napt_test_state == HSAN_NAPT_TEST_UNCERTAIN ||
++			 ((test->ifc_state == HSAN_STAGE1_IFC_ACTIVE ||
++			   test->ifc_state == HSAN_STAGE1_IFC_UNCERTAIN) &&
++			  test->ifc_action_first == STAGE1_IFC_FWD_GEMAC3))
+ 			ret = -EBUSY;
+ 		else
+ 			ret = hsan_gemac3_loopback(port, mode);
+@@ -1844,6 +1869,8 @@
+ 		ret = hsan_stage1_set_ip_ifc(test, 1);
+ 	else if (sysfs_streq(line, "ifc-install-napt-pri3"))
+ 		ret = hsan_stage1_set_ip_ifc(test, 3);
++	else if (sysfs_streq(line, "ifc-direct-gemac3"))
++		ret = hsan_stage1_set_gemac3_ifc(test);
+ 	else
+ 		ret = -EINVAL;
+ 	if (str_has_prefix(line, "napt-"))
