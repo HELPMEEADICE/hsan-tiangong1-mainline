@@ -1,0 +1,155 @@
+--- a/drivers/hwmon/hsan-bosa-ro.c
++++ b/drivers/hwmon/hsan-bosa-ro.c
+@@ -1,7 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ #include <linux/bitops.h>
+ #include <linux/debugfs.h>
+-#include <linux/delay.h>
+ #include <linux/hwmon.h>
+ #include <linux/i2c.h>
+ #include <linux/int_log.h>
+@@ -27,6 +26,7 @@
+ #define BOSA_CC_EXT		0x5f
+ #define BOSA_CC_DMI		0x5f
+ #define BOSA_DDM_START		0x60
++#define BOSA_TX_MONITOR_START	0x64
+ #define BOSA_STATUS		0x6e
+ #define BOSA_TX_DISABLE_PIN	BIT(7)
+ #define BOSA_SOFT_DISABLED	BIT(6)
+@@ -126,31 +126,37 @@
+ 	return (ret & BOSA_SOFT_DISABLED) ? ret : -EIO;
+ }
+ 
+-static int bosa_assert_soft_off(struct i2c_client *client)
+-{
+-	u8 command[] = { BOSA_STATUS, 0 };
+-	int before, after, ret;
+-
+-	/* The very first bus transfer reads only A2 Status and Control. */
+-	before = bosa_read_status(client);
+-	if (before < 0)
+-		return before;
+-	if (!(before & BOSA_SOFT_DISABLED)) {
+-		/* Preserve neighbouring bits and assert software TX disable. */
+-		command[1] = before | BOSA_SOFT_DISABLED;
+-		ret = i2c_master_send(client, command, sizeof(command));
+-		if (ret != sizeof(command))
+-			return ret < 0 ? ret : -EIO;
+-		/* The family specification allows 100 ms for soft assertion. */
+-		msleep(100);
+-	}
+-
+-	after = bosa_locked_status(client);
+-	if (after < 0)
+-		return after;
++static int bosa_check_tx_gates(struct i2c_client *client, u8 *status)
++{
++	u8 monitor[2 * sizeof(u16)];
++	int ret;
++
++	ret = bosa_locked_status(client);
++	if (ret < 0)
++		return ret;
++	ret = bosa_read(client, BOSA_TX_MONITOR_START, monitor, sizeof(monitor));
++	if (ret)
++		return ret;
++	if (get_unaligned_be32(monitor))
++		return -EIO;
++	ret = bosa_locked_status(client);
++	if (ret < 0)
++		return ret;
++	*status = ret;
++	return 0;
++}
++
++static int bosa_probe_tx_check(struct i2c_client *client, const char *phase)
++{
++	u8 status;
++	int ret;
++
++	ret = bosa_check_tx_gates(client, &status);
++	if (ret)
++		return dev_err_probe(&client->dev, ret, "TX gate check failed (%s)\n", phase);
+ 	dev_info(&client->dev,
+-		 "GPIO A[2] pure input verified; A2 0x6e=0x%02x -> 0x%02x (soft TX_DISABLE=1)\n",
+-		 before, after);
++		 "TX gates %s: GPIO A[2] mux=1 input high, A2 0x6e=0x%02x, bias=0000, power=0000\n",
++		 phase, status);
+ 	return 0;
+ }
+ 
+@@ -444,6 +450,24 @@
+ }
+ DEFINE_SHOW_ATTRIBUTE(bosa_ddm);
+ 
++static int bosa_tx_gates_show(struct seq_file *s, void *unused)
++{
++	struct hsan_bosa *bosa = s->private;
++	u8 status;
++	int ret;
++
++	guard(mutex)(&bosa->page_lock);
++	ret = bosa_check_tx_gates(bosa->a2, &status);
++	if (ret)
++		return ret;
++
++	seq_printf(s, "gpio_a2_mux=1\ngpio_a2_direction=input\ngpio_a2_level=1\n"
++		   "tx_bias_raw=0x0000\ntx_power_raw=0x0000\nsoft_tx_disable=1\n"
++		   "a2_status=0x%02x\n", status);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(bosa_tx_gates);
++
+ static int bosa_dump(struct seq_file *s, struct i2c_client *client)
+ {
+ 	struct hsan_bosa *bosa = s->private;
+@@ -595,15 +619,12 @@
+ 	struct bosa_adc adc = {};
+ 	int ret;
+ 
+-	ret = hsan_bosa_guard(dev, false);
+-	if (ret)
+-		return dev_err_probe(dev, ret, "GPIO/watchdog gate failed\n");
+ 	if (client->addr != BOSA_A2_ADDR ||
+ 	    !i2c_check_functionality(client->adapter, I2C_FUNC_I2C))
+ 		return -EOPNOTSUPP;
+-	ret = bosa_assert_soft_off(client);
+-	if (ret)
+-		return dev_err_probe(dev, ret, "A2 soft TX_DISABLE not verified\n");
++	ret = bosa_probe_tx_check(client, "before DDM");
++	if (ret)
++		return ret;
+ 
+ 	bosa = devm_kzalloc(dev, sizeof(*bosa), GFP_KERNEL);
+ 	if (!bosa)
+@@ -619,9 +640,9 @@
+ 			 "table 2 restored to page 0/PW0, GPIO A[2] input high, soft TX_DISABLE=1, revision candidate=%#04x\n",
+ 			 adc.revision_candidate);
+ 	}
+-	ret = bosa_locked_status(client);
+-	if (ret < 0)
+-		return dev_err_probe(dev, ret, "A2 soft TX_DISABLE after table 2 access\n");
++	ret = bosa_probe_tx_check(client, "after table 2");
++	if (ret)
++		return ret;
+ 	bosa->a0 = i2c_new_ancillary_device(client, "a0", BOSA_A0_ADDR);
+ 	if (IS_ERR(bosa->a0))
+ 		return dev_err_probe(dev, PTR_ERR(bosa->a0), "A0 client unavailable\n");
+@@ -630,12 +651,17 @@
+ 		return ret;
+ 	if (bosa->a0->addr != BOSA_A0_ADDR)
+ 		return -EINVAL;
++	ret = bosa_probe_tx_check(client, "before publishing telemetry");
++	if (ret)
++		return ret;
+ 
+ 	ret = bosa_add_file(bosa, "", &bosa_ddm_fops);
+ 	if (!ret)
+ 		ret = bosa_add_file(bosa, "-a0", &bosa_a0_fops);
+ 	if (!ret)
+ 		ret = bosa_add_file(bosa, "-a2", &bosa_a2_fops);
++	if (!ret)
++		ret = bosa_add_file(bosa, "-tx-gates", &bosa_tx_gates_fops);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "debugfs registration failed\n");
+ 

@@ -1,0 +1,5 @@
+a64ec9dc1622c077ecea36c1d1556c1d69a240475266fb0774a0957549c01111  build-pon-bosa.py
+4cb994ea05f53b10a9e4ece7281f40b482ddd3f1d29d69fcaa2fce3c7a90e7c9  kernel/drivers/hwmon/hsan-bosa-bus.c
+d3f73bca9e6f727e14c49835670bfcdd1e548727935af467aeb9f58ccbccd59d  kernel/drivers/hwmon/hsan-bosa-ro.c
+a36888e51dadeafb59e3739c7cd8db3b2c73044b97601dbe01b6f0b8da6f22e1  kernel-patches/pon-bosa-ro.patch
+72302cc5199eebd91368aa6ef4aae2eaa5eaa964da930edd907a73f4b289940b  qualify-stage7a4.py

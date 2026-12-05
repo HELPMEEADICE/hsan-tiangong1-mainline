@@ -1,0 +1,868 @@
+--- a/arch/arm/boot/dts/hisilicon/hsan-tiangong1-hbmb-stage6m.dts
++++ b/arch/arm/boot/dts/hisilicon/hsan-tiangong1-hbmb-stage6m.dts
+@@ -43,4 +43,4 @@
+ 	hisilicon,woe-memory-region = <&{/reserved-memory/fermion@99800000}>;
+ };
+ 
+-#include "hsan-tiangong1-hbmb-stage7a2.dtsi"
++#include "hsan-tiangong1-hbmb-stage7a3.dtsi"
+--- a/arch/arm/boot/dts/hisilicon/hsan-tiangong1-hbmb-stage7a2.dtsi
++++ /dev/null
+@@ -1,44 +0,0 @@
+-// SPDX-License-Identifier: GPL-2.0-only
+-#include <dt-bindings/clock/hisilicon,hsan-crg.h>
+-#include <dt-bindings/gpio/gpio.h>
+-#include <dt-bindings/interrupt-controller/arm-gic.h>
+-#include <dt-bindings/reset/hisilicon,hsan-crg.h>
+-
+-&hgpio_mux0 {
+-	bosa_lock_pins: bosa-lock-pins {
+-		pinctrl-single,pins = <0x04 1>, <0x08 1>;
+-	};
+-
+-	bosa_i2c0_pins: bosa-i2c0-pins {
+-		pinctrl-single,pins = <0x10 2>, <0x14 2>;
+-	};
+-};
+-
+-/ {
+-	bosa_i2c: i2c@10106000 {
+-		compatible = "snps,designware-i2c";
+-		reg = <0x10106000 0x1000>;
+-		interrupts = <GIC_SPI 19 IRQ_TYPE_LEVEL_HIGH>;
+-		clocks = <&crg HSAN_CLK_I2C0>;
+-		resets = <&crg HSAN_RST_I2C0>;
+-		clock-frequency = <100000>;
+-		i2c-sda-hold-time-ns = <500>;
+-		i2c-sda-falling-time-ns = <975>;
+-		i2c-scl-falling-time-ns = <255>;
+-		pinctrl-names = "default";
+-		pinctrl-0 = <&bosa_i2c0_pins>;
+-		#address-cells = <1>;
+-		#size-cells = <0>;
+-		status = "disabled";
+-
+-		optic@51 {
+-			compatible = "hisilicon,tiangong1-gn25l95d-monitor";
+-			reg = <0x51>;
+-			pinctrl-names = "optical-lock";
+-			pinctrl-0 = <&bosa_lock_pins>;
+-			bob-power-gpios = <&gpio0 1 GPIO_ACTIVE_LOW>;
+-			/* A[2] output polarity is required to provide tx-off-gpios. */
+-			status = "disabled";
+-		};
+-	};
+-};
+--- /dev/null
++++ b/arch/arm/boot/dts/hisilicon/hsan-tiangong1-hbmb-stage7a3.dtsi
+@@ -0,0 +1,43 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#include <dt-bindings/clock/hisilicon,hsan-crg.h>
++#include <dt-bindings/interrupt-controller/arm-gic.h>
++#include <dt-bindings/reset/hisilicon,hsan-crg.h>
++
++&hgpio_mux0 {
++	bosa_i2c0_pins: bosa-i2c0-pins {
++		pinctrl-single,pins = <0x10 2>, <0x14 2>;
++	};
++};
++
++/ {
++	bosa-diagnostics {
++		compatible = "hisilicon,tiangong1-bosa-diagnostics";
++		#address-cells = <1>;
++		#size-cells = <1>;
++		ranges;
++
++		i2c@10106000 {
++			compatible = "snps,designware-i2c";
++			reg = <0x10106000 0x1000>;
++			interrupts = <GIC_SPI 19 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&crg HSAN_CLK_I2C0>;
++			resets = <&crg HSAN_RST_I2C0>;
++			clock-frequency = <100000>;
++			i2c-sda-hold-time-ns = <500>;
++			i2c-sda-falling-time-ns = <975>;
++			i2c-scl-falling-time-ns = <255>;
++			pinctrl-names = "default";
++			pinctrl-0 = <&bosa_i2c0_pins>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			status = "okay";
++
++			optic@51 {
++				compatible = "hisilicon,tiangong1-gn25l95d-monitor";
++				reg = <0x51>, <0x50>;
++				reg-names = "a2", "a0";
++				status = "okay";
++			};
++		};
++	};
++};
+--- a/drivers/hwmon/Kconfig
++++ b/drivers/hwmon/Kconfig
+@@ -30,10 +30,11 @@
+ 
+ config SENSORS_HSAN_BOSA_RO
+ 	bool "HiSilicon HBMB BOSA read-only diagnostics"
+-	depends on I2C && GPIOLIB && OF && PINCTRL && DEBUG_FS
+-	help
+-	  Monitor the BOSA after holding the GPIO burst gate off and
+-	  verifying the chip software TX disable.
++	depends on I2C && OF && DEBUG_FS && HAS_IOMEM && DW_WATCHDOG
++	depends on I2C_DESIGNWARE_PLATFORM && WATCHDOG_HANDLE_BOOT_ENABLED
++	help
++	  Qualify the bootloader GPIO input and watchdog before enabling
++	  I2C0, then assert software TX disable for cold BOSA diagnostics.
+ 
+ config HWMON_DEBUG_CHIP
+ 	bool "Hardware Monitoring Chip debugging messages"
+--- a/drivers/hwmon/Makefile
++++ b/drivers/hwmon/Makefile
+@@ -251,4 +251,4 @@
+ 
+ ccflags-$(CONFIG_HWMON_DEBUG_CHIP) := -DDEBUG
+ 
+-obj-$(CONFIG_SENSORS_HSAN_BOSA_RO) += hsan-bosa-ro.o
++obj-$(CONFIG_SENSORS_HSAN_BOSA_RO) += hsan-bosa-bus.o hsan-bosa-ro.o
+--- /dev/null
++++ b/drivers/hwmon/hsan-bosa-bus.c
+@@ -0,0 +1,146 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#include <linux/bits.h>
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/jiffies.h>
++#include <linux/of.h>
++#include <linux/of_platform.h>
++#include <linux/platform_device.h>
++
++#include "hsan-bosa.h"
++
++#define HBMB_WDT_CR		0x10128000
++#define HBMB_WDT_TORR		0x04
++#define HBMB_WDT_CCVR		0x08
++#define HBMB_WDT_TOP15		0x0f
++#define HBMB_GPIO_A_DDR		0x10109004
++#define HBMB_GPIO_A_EXT		0x4c
++#define HBMB_A1_MUX		0x11815004
++#define HBMB_A2_MUX		0x04
++#define HBMB_MUX_FN		GENMASK(2, 0)
++#define HBMB_MUX_GPIO		1
++
++static int hsan_bosa_watchdog_bound(void)
++{
++	struct platform_device *watchdog;
++	struct device_node *node;
++	bool bound;
++
++	node = of_find_node_by_path("/watchdog@10128000");
++	if (!node)
++		return -ENODEV;
++	watchdog = of_find_device_by_node(node);
++	of_node_put(node);
++	if (!watchdog)
++		return -EPROBE_DEFER;
++
++	device_lock(&watchdog->dev);
++	bound = device_is_bound(&watchdog->dev) &&
++		!strcmp(watchdog->dev.driver->name, "dw_wdt");
++	device_unlock(&watchdog->dev);
++	put_device(&watchdog->dev);
++
++	return bound ? 0 : -EPROBE_DEFER;
++}
++
++static int hsan_bosa_watchdog(struct device *dev, bool verify_reload)
++{
++	unsigned long deadline = jiffies + msecs_to_jiffies(25000);
++	u32 cr, torr, count, previous = 0;
++	int ret = -EIO;
++	void __iomem *wdt;
++
++	wdt = ioremap(HBMB_WDT_CR, HBMB_WDT_CCVR + sizeof(u32));
++	if (!wdt)
++		return -ENOMEM;
++
++	do {
++		cr = readl(wdt);
++		torr = readl(wdt + HBMB_WDT_TORR);
++		count = readl(wdt + HBMB_WDT_CCVR);
++		if (!(cr & BIT(0)) || torr != HBMB_WDT_TOP15 || !count)
++			break;
++		if (!verify_reload || (previous && count > previous)) {
++			ret = 0;
++			break;
++		}
++		previous = count;
++		/* The watchdog core feeds at half the approximately 45 s period. */
++		msleep(50);
++	} while (time_before(jiffies, deadline));
++
++	iounmap(wdt);
++	if (verify_reload && !ret)
++		dev_info(dev, "watchdog CR=%#x TORR=%#x CCVR reload %#x -> %#x\n",
++			 cr, torr, previous, count);
++	if (ret)
++		dev_err(dev, "watchdog gate failed: CR=%#x TORR=%#x CCVR=%#x\n",
++			cr, torr, count);
++	return ret;
++}
++
++int hsan_bosa_guard(struct device *dev, bool verify_reload)
++{
++	void __iomem *mux, *gpio;
++	u32 a1, a2, ddr, ext;
++	int ret;
++
++	ret = hsan_bosa_watchdog(dev, verify_reload);
++	if (ret)
++		return ret;
++
++	mux = ioremap(HBMB_A1_MUX, HBMB_A2_MUX + sizeof(u32));
++	if (!mux)
++		return -ENOMEM;
++	a2 = readl(mux + HBMB_A2_MUX) & HBMB_MUX_FN;
++	a1 = readl(mux) & HBMB_MUX_FN;
++	iounmap(mux);
++
++	gpio = ioremap(HBMB_GPIO_A_DDR, HBMB_GPIO_A_EXT + sizeof(u32));
++	if (!gpio)
++		return -ENOMEM;
++	ddr = readl(gpio);
++	ext = readl(gpio + HBMB_GPIO_A_EXT);
++	iounmap(gpio);
++
++	if (a2 != HBMB_MUX_GPIO || (ddr & BIT(2)) ||
++	    a1 != HBMB_MUX_GPIO || (ext & BIT(1))) {
++		dev_err(dev, "GPIO gate failed: A[2] mux=%u A[1] mux=%u DDR=%#x EXT=%#x\n",
++			a2, a1, ddr, ext);
++		return -EIO;
++	}
++	if (verify_reload)
++		dev_info(dev, "GPIO A[2] mux=%u input level=%u; GPIO A[1] mux=%u %s level=0 (BOB supply enabled)\n",
++			 a2, !!(ext & BIT(2)), a1, ddr & BIT(1) ? "output" : "input");
++	return 0;
++}
++
++static int hsan_bosa_bus_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	int ret;
++
++	ret = hsan_bosa_watchdog_bound();
++	if (ret)
++		return dev_err_probe(dev, ret, "waiting for DesignWare watchdog\n");
++	ret = hsan_bosa_guard(dev, true);
++	if (ret)
++		return ret;
++
++	return devm_of_platform_populate(dev);
++}
++
++static const struct of_device_id hsan_bosa_bus_of_match[] = {
++	{ .compatible = "hisilicon,tiangong1-bosa-diagnostics" },
++	{ }
++};
++
++static struct platform_driver hsan_bosa_bus_driver = {
++	.probe = hsan_bosa_bus_probe,
++	.driver = {
++		.name = "hsan-bosa-bus",
++		.of_match_table = hsan_bosa_bus_of_match,
++		.suppress_bind_attrs = true,
++	},
++};
++builtin_platform_driver(hsan_bosa_bus_driver);
+--- a/drivers/hwmon/hsan-bosa-ro.c
++++ b/drivers/hwmon/hsan-bosa-ro.c
+@@ -2,18 +2,29 @@
+ #include <linux/bitops.h>
+ #include <linux/debugfs.h>
+ #include <linux/delay.h>
+-#include <linux/gpio/consumer.h>
++#include <linux/hwmon.h>
+ #include <linux/i2c.h>
+ #include <linux/int_log.h>
+ #include <linux/math64.h>
+ #include <linux/of.h>
+-#include <linux/pinctrl/consumer.h>
+ #include <linux/seq_file.h>
+ #include <linux/unaligned.h>
+ 
++#include "hsan-bosa.h"
++
+ #define BOSA_A0_ADDR		0x50
+ #define BOSA_A2_ADDR		0x51
++#define BOSA_A0_OPTIONS		0x41
++#define BOSA_LOS_INVERTED	BIT(2)
++#define BOSA_LOS_NORMAL		BIT(1)
+ #define BOSA_DIAG_TYPE		0x5c
++#define BOSA_DDM_PRESENT	BIT(6)
++#define BOSA_DDM_INTERNAL	BIT(5)
++#define BOSA_DDM_EXTERNAL	BIT(4)
++#define BOSA_RX_AVERAGE		BIT(3)
++#define BOSA_CC_BASE		0x3f
++#define BOSA_CC_EXT		0x5f
++#define BOSA_CC_DMI		0x5f
+ #define BOSA_DDM_START		0x60
+ #define BOSA_STATUS		0x6e
+ #define BOSA_TX_DISABLE_PIN	BIT(7)
+@@ -22,11 +33,31 @@
+ #define BOSA_RX_LOS		BIT(1)
+ #define BOSA_DATA_NOT_READY	BIT(0)
+ 
++enum bosa_ddm_word {
++	BOSA_TEMP,
++	BOSA_VCC,
++	BOSA_TX_BIAS,
++	BOSA_TX_POWER,
++	BOSA_RX_POWER,
++	BOSA_DDM_WORDS,
++};
++
+ struct hsan_bosa {
+ 	struct i2c_client *a2;
+ 	struct i2c_client *a0;
+-	struct gpio_desc *tx_off;
+-	struct gpio_desc *power;
++};
++
++struct bosa_sample {
++	u8 a0[BOSA_CC_EXT + 1];
++	u8 a2[BOSA_DDM_START + BOSA_DDM_WORDS * sizeof(u16)];
++	u8 status;
++	bool ddm_ready;
++	bool a0_valid;
++	bool a2_valid;
++	bool internal;
++	bool average;
++	int a0_error;
++	int a2_error;
+ };
+ 
+ static int bosa_read(struct i2c_client *client, u8 reg, u8 *data, u16 len)
+@@ -38,7 +69,7 @@
+ 	};
+ 	int ret;
+ 
+-	/* Only the register pointer precedes the repeated-start read. */
++	/* The write message sets only the pointer for the repeated-start read. */
+ 	ret = i2c_transfer(client->adapter, msgs, ARRAY_SIZE(msgs));
+ 	if (ret < 0)
+ 		return ret;
+@@ -46,46 +77,55 @@
+ 	return ret == ARRAY_SIZE(msgs) ? 0 : -EIO;
+ }
+ 
+-static int bosa_status(struct hsan_bosa *bosa)
++static int bosa_read_status(struct i2c_client *client)
+ {
+ 	u8 status;
+ 	int ret;
+ 
+-	ret = gpiod_get_direction(bosa->tx_off);
+-	if (ret)
+-		return ret < 0 ? ret : -EIO;
+-	ret = gpiod_get_value_cansleep(bosa->tx_off);
+-	if (ret <= 0)
+-		return ret ?: -EIO;
+-	ret = gpiod_get_value_cansleep(bosa->power);
+-	if (ret <= 0)
+-		return ret ?: -EIO;
+-
+-	ret = bosa_read(bosa->a2, BOSA_STATUS, &status, 1);
++	ret = bosa_read(client, BOSA_STATUS, &status, sizeof(status));
+ 	return ret ?: status;
+ }
+ 
+-static int bosa_assert_soft_off(struct hsan_bosa *bosa)
++static int bosa_locked_status(struct i2c_client *client)
++{
++	int ret;
++
++	ret = hsan_bosa_guard(&client->dev, false);
++	if (ret)
++		return ret;
++	ret = bosa_read_status(client);
++	if (ret < 0)
++		return ret;
++
++	return (ret & BOSA_SOFT_DISABLED) ? ret : -EIO;
++}
++
++static int bosa_assert_soft_off(struct i2c_client *client)
+ {
+ 	u8 command[] = { BOSA_STATUS, 0 };
+-	int status, ret;
+-
+-	status = bosa_status(bosa);
+-	if (status < 0 || (status & BOSA_SOFT_DISABLED))
+-		return status;
+-
+-	/* Preserve the neighbouring writable status bits. Never select a page. */
+-	command[1] = status | BOSA_SOFT_DISABLED;
+-	ret = i2c_master_send(bosa->a2, command, sizeof(command));
+-	if (ret != sizeof(command))
+-		return ret < 0 ? ret : -EIO;
+-
+-	/* The family data sheet allows 100 ms for the disable to take effect. */
+-	msleep(100);
+-	status = bosa_status(bosa);
+-	if (status < 0)
+-		return status;
+-	return (status & BOSA_SOFT_DISABLED) ? status : -EIO;
++	int before, after, ret;
++
++	/* The very first bus transfer reads only A2 Status and Control. */
++	before = bosa_read_status(client);
++	if (before < 0)
++		return before;
++	if (!(before & BOSA_SOFT_DISABLED)) {
++		/* Preserve neighbouring bits. This is the only data write. */
++		command[1] = before | BOSA_SOFT_DISABLED;
++		ret = i2c_master_send(client, command, sizeof(command));
++		if (ret != sizeof(command))
++			return ret < 0 ? ret : -EIO;
++		/* The family specification allows 100 ms for soft assertion. */
++		msleep(100);
++	}
++
++	after = bosa_locked_status(client);
++	if (after < 0)
++		return after;
++	dev_info(&client->dev,
++		 "GPIO A[2] pure input verified; A2 0x6e=0x%02x -> 0x%02x (soft TX_DISABLE=1)\n",
++		 before, after);
++	return 0;
+ }
+ 
+ static u8 bosa_checksum(const u8 *data, size_t len)
+@@ -98,93 +138,117 @@
+ 	return sum;
+ }
+ 
+-static int bosa_ddm_show(struct seq_file *s, void *unused)
+-{
+-	struct hsan_bosa *bosa = s->private;
+-	u8 ddm[10], a0[96], a2_cal[96];
+-	u16 bias, tx, rx, vcc;
+-	bool a0_valid, internal, average, a2_cal_valid;
+-	int status, tx_raw, ret, a0_ret, a2_cal_ret;
+-	s16 temp;
+-
+-	status = bosa_status(bosa);
++static int bosa_collect(struct hsan_bosa *bosa, struct bosa_sample *sample)
++{
++	u8 mode;
++	int status;
++
++	status = bosa_locked_status(bosa->a2);
+ 	if (status < 0)
+ 		return status;
+-	if (!(status & BOSA_SOFT_DISABLED))
+-		return -EIO;
+-	tx_raw = gpiod_get_raw_value_cansleep(bosa->tx_off);
+-	if (tx_raw < 0)
+-		return tx_raw;
++	sample->ddm_ready = !(status & BOSA_DATA_NOT_READY);
++	sample->a2_error = bosa_read(bosa->a2, 0, sample->a2,
++				    sample->ddm_ready ? sizeof(sample->a2) : BOSA_DDM_START);
++	sample->a0_error = bosa_read(bosa->a0, 0, sample->a0, sizeof(sample->a0));
++	status = bosa_locked_status(bosa->a2);
++	if (status < 0)
++		return status;
++	sample->status = status;
++	sample->ddm_ready &= !(status & BOSA_DATA_NOT_READY);
++	sample->a0_valid = !sample->a0_error && sample->a0[0] && sample->a0[0] != 0xff &&
++		bosa_checksum(sample->a0, BOSA_CC_BASE) == sample->a0[BOSA_CC_BASE] &&
++		bosa_checksum(sample->a0 + BOSA_CC_BASE + 1,
++			      BOSA_CC_EXT - BOSA_CC_BASE - 1) == sample->a0[BOSA_CC_EXT];
++	sample->a2_valid = !sample->a2_error &&
++		bosa_checksum(sample->a2, BOSA_CC_DMI) == sample->a2[BOSA_CC_DMI];
++	if (sample->a0_valid) {
++		mode = sample->a0[BOSA_DIAG_TYPE];
++		sample->internal = (mode & (BOSA_DDM_PRESENT | BOSA_DDM_INTERNAL |
++					    BOSA_DDM_EXTERNAL)) ==
++				   (BOSA_DDM_PRESENT | BOSA_DDM_INTERNAL);
++		sample->average = sample->internal && (mode & BOSA_RX_AVERAGE);
++	}
++	return 0;
++}
++
++static u16 bosa_word(const struct bosa_sample *sample, enum bosa_ddm_word word)
++{
++	return get_unaligned_be16(sample->a2 + BOSA_DDM_START + word * sizeof(u16));
++}
++
++static void bosa_print_power(struct seq_file *s, const char *name, u16 raw)
++{
++	seq_printf(s, "%s_power_nanowatts=%u\n", name, raw * 100U);
++	if (raw)
++		seq_printf(s, "%s_power_millidbm=%lld\n", name,
++			   div_s64(((s64)intlog10(raw) - (4LL << 24)) * 10000,
++				   BIT(24)));
++	else
++		seq_printf(s, "%s_power_millidbm=below_floor\n", name);
++}
++
++static int bosa_ddm_show(struct seq_file *s, void *unused)
++{
++	struct hsan_bosa *bosa = s->private;
++	struct bosa_sample sample = {};
++	u16 bias, tx, rx, vcc;
++	int ret;
++	u8 los;
++	s16 temp;
++
++	ret = bosa_collect(bosa, &sample);
++	if (ret)
++		return ret;
+ 
+ 	seq_puts(s, "board_optic_profile=GN25L95D\nsilicon_id=unavailable\n");
+-	seq_printf(s, "gpio_tx_off_raw=%d\nsoft_tx_disable=1\na2_status=0x%02x\n",
+-		   tx_raw, status);
++	seq_printf(s, "gpio_a2_mux=1\ngpio_a2_direction=input\nsoft_tx_disable=1\na2_status=0x%02x\n",
++		   sample.status);
+ 	seq_printf(s, "tx_disable_pin_raw=%u\nrx_los_pin_raw=%u\ntx_fault_pin_raw=%u\n",
+-		   !!(status & BOSA_TX_DISABLE_PIN), !!(status & BOSA_RX_LOS),
+-		   !!(status & BOSA_TX_FAULT));
+-	if (status & BOSA_DATA_NOT_READY) {
+-		seq_puts(s, "ddm_ready=0\n");
+-		return 0;
+-	}
+-	seq_puts(s, "ddm_ready=1\n");
+-	ret = bosa_read(bosa->a2, BOSA_DDM_START, ddm, sizeof(ddm));
+-	if (ret) {
+-		seq_printf(s, "ddm_error=%d\n", ret);
+-		return 0;
+-	}
+-	a0_ret = bosa->a0 ? bosa_read(bosa->a0, 0, a0, sizeof(a0)) : -ENODEV;
+-	a2_cal_ret = bosa_read(bosa->a2, 0, a2_cal, sizeof(a2_cal));
+-	temp = get_unaligned_be16(ddm);
+-	vcc = get_unaligned_be16(ddm + 2);
+-	bias = get_unaligned_be16(ddm + 4);
+-	tx = get_unaligned_be16(ddm + 6);
+-	rx = get_unaligned_be16(ddm + 8);
+-	a0_valid = !a0_ret && a0[0] && a0[0] != 0xff &&
+-		   bosa_checksum(a0, 63) == a0[63] &&
+-		   bosa_checksum(a0 + 64, 31) == a0[95];
+-	a2_cal_valid = !a2_cal_ret && bosa_checksum(a2_cal, 95) == a2_cal[95];
+-	internal = a0_valid &&
+-		   (a0[BOSA_DIAG_TYPE] & (BIT(6) | BIT(5) | BIT(4))) ==
+-		   (BIT(6) | BIT(5));
+-	average = internal && (a0[BOSA_DIAG_TYPE] & BIT(3));
+-
+-	if (a0_ret)
+-		seq_printf(s, "a0_error=%d\n", a0_ret);
+-	else
++		   !!(sample.status & BOSA_TX_DISABLE_PIN),
++		   !!(sample.status & BOSA_RX_LOS), !!(sample.status & BOSA_TX_FAULT));
++	seq_printf(s, "ddm_ready=%u\n", sample.ddm_ready);
++	if (sample.a0_error) {
++		seq_printf(s, "a0_error=%d\n", sample.a0_error);
++	} else {
+ 		seq_printf(s, "module_identifier=0x%02x\na0_checksum_valid=%u\n"
+-			   "a0_diagnostic_type=0x%02x\n", a0[0], a0_valid,
+-			   a0[BOSA_DIAG_TYPE]);
+-	if (a0_valid && hweight8(a0[0x41] & (BIT(2) | BIT(1))) == 1)
+-		seq_printf(s, "los=%u\nlos_source=a2_pin_with_a0_polarity\n",
+-			   !!(status & BOSA_RX_LOS) ^ !!(a0[0x41] & BIT(2)));
+-	if (a2_cal_ret)
+-		seq_printf(s, "a2_calibration_error=%d\n", a2_cal_ret);
+-	else
+-		seq_printf(s, "a2_cc_dmi=0x%02x\na2_cc_dmi_valid=%u\n",
+-			   a2_cal[95], a2_cal_valid);
++			   "a0_diagnostic_type=0x%02x\na0_vendor_oui=%3phN\n",
++			   sample.a0[0], sample.a0_valid, sample.a0[BOSA_DIAG_TYPE],
++			   sample.a0 + 0x25);
++		los = sample.a0[BOSA_A0_OPTIONS] & (BOSA_LOS_INVERTED | BOSA_LOS_NORMAL);
++		if (sample.a0_valid && hweight8(los) == 1)
++			seq_printf(s, "los=%u\nlos_source=a2_pin_with_a0_polarity\n",
++				   !!(sample.status & BOSA_RX_LOS) ^ (los == BOSA_LOS_INVERTED));
++	}
++	if (sample.a2_error) {
++		seq_printf(s, "a2_calibration_error=%d\n", sample.a2_error);
++		if (sample.ddm_ready)
++			seq_printf(s, "ddm_error=%d\n", sample.a2_error);
++		return 0;
++	}
++	seq_printf(s, "a2_cc_dmi=0x%02x\na2_cc_dmi_valid=%u\n",
++		   sample.a2[BOSA_CC_DMI], sample.a2_valid);
++	if (!sample.ddm_ready)
++		return 0;
++
++	temp = bosa_word(&sample, BOSA_TEMP);
++	vcc = bosa_word(&sample, BOSA_VCC);
++	bias = bosa_word(&sample, BOSA_TX_BIAS);
++	tx = bosa_word(&sample, BOSA_TX_POWER);
++	rx = bosa_word(&sample, BOSA_RX_POWER);
+ 	seq_printf(s, "raw_ddm=%04x %04x %04x %04x %04x\n",
+ 		   (u16)temp, vcc, bias, tx, rx);
+-	if (!internal || !a2_cal_valid) {
++	if (!sample.internal || !sample.a2_valid) {
+ 		seq_puts(s, "conversion=unverified_calibration\n");
+ 		return 0;
+ 	}
+ 
+-	seq_printf(s, "temperature_millicelsius=%d\nvcc_microvolts=%u\n",
+-		   DIV_ROUND_CLOSEST((int)temp * 1000, 256), vcc * 100U);
+-	seq_printf(s, "tx_bias_microamps=%u\ntx_power_nanowatts=%u\n",
+-		   bias * 2U, tx * 100U);
+-	if (!average) {
++	seq_printf(s, "temperature_millicelsius=%d\nvcc_microvolts=%u\ntx_bias_microamps=%u\n",
++		   DIV_ROUND_CLOSEST((int)temp * 1000, 256), vcc * 100U, bias * 2U);
++	bosa_print_power(s, "tx", tx);
++	if (sample.average)
++		bosa_print_power(s, "rx", rx);
++	else
+ 		seq_puts(s, "rx_power_millidbm=not_average_power\n");
+-		return 0;
+-	}
+-
+-	seq_printf(s, "rx_power_nanowatts=%u\n", rx * 100U);
+-	if (rx)
+-		seq_printf(s, "rx_power_millidbm=%lld\n",
+-			   div_s64(((s64)intlog10(rx) - (4LL << 24)) * 10000,
+-				   BIT(24)));
+-	else
+-		seq_puts(s, "rx_power_millidbm=below_floor\n");
+ 	return 0;
+ }
+ DEFINE_SHOW_ATTRIBUTE(bosa_ddm);
+@@ -192,23 +256,28 @@
+ static int bosa_dump(struct seq_file *s, struct i2c_client *client)
+ {
+ 	struct hsan_bosa *bosa = s->private;
+-	u8 data[128];
++	u8 data[256];
+ 	int status, ret, offset;
+ 
+-	status = bosa_status(bosa);
++	status = bosa_locked_status(bosa->a2);
+ 	if (status < 0)
+ 		return status;
+-	if (!(status & BOSA_SOFT_DISABLED))
++
++	/* The A2 upper half shows the selected page. Never change the selector. */
++	ret = bosa_read(client, 0, data, 128);
++	if (ret)
++		return ret;
++	ret = bosa_read(client, 128, data + 128, 128);
++	if (ret)
++		return ret;
++	if (client == bosa->a2 && !(data[BOSA_STATUS] & BOSA_SOFT_DISABLED))
+ 		return -EIO;
+-
+-	/* Read both halves independently. A2 upper is the current page only. */
+-	for (offset = 0; offset < 256; offset += sizeof(data)) {
+-		ret = bosa_read(client, offset, data, sizeof(data));
+-		if (ret)
+-			return ret;
+-		for (int i = 0; i < sizeof(data); i += 16)
+-			seq_printf(s, "%02x: %16ph\n", offset + i, data + i);
+-	}
++	status = bosa_locked_status(bosa->a2);
++	if (status < 0)
++		return status;
++
++	for (offset = 0; offset < sizeof(data); offset += 16)
++		seq_printf(s, "%02x: %16ph\n", offset, data + offset);
+ 	return 0;
+ }
+ 
+@@ -227,6 +296,66 @@
+ 	return bosa_dump(s, bosa->a2);
+ }
+ DEFINE_SHOW_ATTRIBUTE(bosa_a2);
++
++static umode_t bosa_hwmon_visible(const void *data, enum hwmon_sensor_types type,
++				 u32 attr, int channel)
++{
++	return 0444;
++}
++
++static int bosa_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
++			  u32 attr, int channel, long *value)
++{
++	struct hsan_bosa *bosa = dev_get_drvdata(dev);
++	struct bosa_sample sample = {};
++	int ret;
++
++	ret = bosa_collect(bosa, &sample);
++	if (ret)
++		return ret;
++	if (sample.a2_error || sample.a0_error)
++		return sample.a2_error ?: sample.a0_error;
++	if (!sample.ddm_ready || !sample.internal || !sample.a2_valid)
++		return -ENODATA;
++
++	switch (type) {
++	case hwmon_temp:
++		*value = DIV_ROUND_CLOSEST((int)(s16)bosa_word(&sample, BOSA_TEMP) * 1000, 256);
++		return 0;
++	case hwmon_in:
++		*value = DIV_ROUND_CLOSEST(bosa_word(&sample, BOSA_VCC), 10);
++		return 0;
++	case hwmon_curr:
++		*value = DIV_ROUND_CLOSEST(bosa_word(&sample, BOSA_TX_BIAS), 500);
++		return 0;
++	case hwmon_power:
++		if (channel && !sample.average)
++			return -ENODATA;
++		*value = DIV_ROUND_CLOSEST(bosa_word(&sample,
++					channel ? BOSA_RX_POWER : BOSA_TX_POWER), 10);
++		return 0;
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
++static const struct hwmon_ops bosa_hwmon_ops = {
++	.is_visible = bosa_hwmon_visible,
++	.read = bosa_hwmon_read,
++};
++
++static const struct hwmon_channel_info * const bosa_hwmon_channels[] = {
++	HWMON_CHANNEL_INFO(temp, HWMON_T_INPUT),
++	HWMON_CHANNEL_INFO(in, HWMON_I_INPUT),
++	HWMON_CHANNEL_INFO(curr, HWMON_C_INPUT),
++	HWMON_CHANNEL_INFO(power, HWMON_P_INPUT, HWMON_P_INPUT),
++	NULL,
++};
++
++static const struct hwmon_chip_info bosa_hwmon_chip = {
++	.ops = &bosa_hwmon_ops,
++	.info = bosa_hwmon_channels,
++};
+ 
+ static void bosa_remove_debugfs(void *entry)
+ {
+@@ -247,78 +376,53 @@
+ 	return devm_add_action_or_reset(dev, bosa_remove_debugfs, entry);
+ }
+ 
++static void bosa_unregister_a0(void *client)
++{
++	i2c_unregister_device(client);
++}
++
+ static int hsan_bosa_probe(struct i2c_client *client)
+ {
+ 	struct device *dev = &client->dev;
+-	struct gpio_desc *tx_off;
+-	struct pinctrl_state *pins;
+-	struct pinctrl *pinctrl;
+ 	struct hsan_bosa *bosa;
+-	int status, ret;
+-
+-	tx_off = devm_gpiod_get(dev, "tx-off", GPIOD_OUT_HIGH);
+-	if (IS_ERR(tx_off))
+-		return dev_err_probe(dev, PTR_ERR(tx_off), "A[2] burst gate unavailable\n");
+-
+-	/* Keep ownership of the asserted line even if diagnostics fail. */
+-	pinctrl = devm_pinctrl_get(dev);
+-	if (IS_ERR(pinctrl)) {
+-		ret = PTR_ERR(pinctrl);
+-		goto locked_error;
+-	}
+-	pins = pinctrl_lookup_state(pinctrl, "optical-lock");
+-	if (IS_ERR(pins)) {
+-		ret = PTR_ERR(pins);
+-		goto locked_error;
+-	}
+-	ret = pinctrl_select_state(pinctrl, pins);
+-	if (ret)
+-		goto locked_error;
++	struct device *hwmon;
++	int ret;
++
++	ret = hsan_bosa_guard(dev, false);
++	if (ret)
++		return dev_err_probe(dev, ret, "GPIO/watchdog gate failed\n");
++	if (client->addr != BOSA_A2_ADDR ||
++	    !i2c_check_functionality(client->adapter, I2C_FUNC_I2C))
++		return -EOPNOTSUPP;
++	ret = bosa_assert_soft_off(client);
++	if (ret)
++		return dev_err_probe(dev, ret, "A2 soft TX_DISABLE not verified\n");
+ 
+ 	bosa = devm_kzalloc(dev, sizeof(*bosa), GFP_KERNEL);
+-	if (!bosa) {
+-		ret = -ENOMEM;
+-		goto locked_error;
+-	}
+-	bosa->tx_off = tx_off;
++	if (!bosa)
++		return -ENOMEM;
+ 	bosa->a2 = client;
+-	if (client->addr != BOSA_A2_ADDR ||
+-	    !i2c_check_functionality(client->adapter, I2C_FUNC_I2C)) {
+-		ret = -EOPNOTSUPP;
+-		goto locked_error;
+-	}
+-
+-	bosa->power = devm_gpiod_get(dev, "bob-power", GPIOD_ASIS);
+-	if (IS_ERR(bosa->power)) {
+-		ret = PTR_ERR(bosa->power);
+-		goto locked_error;
+-	}
+-	/* Preserve the bootloader's supply state. Confirm the active-low level. */
+-	status = bosa_assert_soft_off(bosa);
+-	if (status < 0) {
+-		ret = status;
+-		goto locked_error;
+-	}
+-	dev_info(dev, "TX locks verified: GPIO A[2] burst gate off; A2 0x6e=0x%02x\n",
+-		 status);
+-
+-	bosa->a0 = devm_i2c_new_dummy_device(dev, client->adapter, BOSA_A0_ADDR);
+-	if (IS_ERR(bosa->a0)) {
+-		dev_warn(dev, "A0 metadata unavailable: %ld\n", PTR_ERR(bosa->a0));
+-		bosa->a0 = NULL;
+-	}
++	bosa->a0 = i2c_new_ancillary_device(client, "a0", BOSA_A0_ADDR);
++	if (IS_ERR(bosa->a0))
++		return dev_err_probe(dev, PTR_ERR(bosa->a0), "A0 client unavailable\n");
++	ret = devm_add_action_or_reset(dev, bosa_unregister_a0, bosa->a0);
++	if (ret)
++		return ret;
++	if (bosa->a0->addr != BOSA_A0_ADDR)
++		return -EINVAL;
+ 
+ 	ret = bosa_add_file(bosa, "", &bosa_ddm_fops);
+-	if (!ret && bosa->a0)
++	if (!ret)
+ 		ret = bosa_add_file(bosa, "-a0", &bosa_a0_fops);
+ 	if (!ret)
+ 		ret = bosa_add_file(bosa, "-a2", &bosa_a2_fops);
+-	if (!ret)
+-		return 0;
+-
+-locked_error:
+-	dev_err(dev, "Optical diagnostics incomplete, retaining the A[2] GPIO: %d\n",
+-		ret);
++	if (ret)
++		return dev_err_probe(dev, ret, "debugfs registration failed\n");
++
++	hwmon = devm_hwmon_device_register_with_info(dev, "gn25l95d", bosa,
++						   &bosa_hwmon_chip, NULL);
++	if (IS_ERR(hwmon))
++		return dev_err_probe(dev, PTR_ERR(hwmon), "hwmon registration failed\n");
+ 	return 0;
+ }
+ 
+--- /dev/null
++++ b/drivers/hwmon/hsan-bosa.h
+@@ -0,0 +1,11 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _HSAN_BOSA_H
++#define _HSAN_BOSA_H
++
++#include <linux/types.h>
++
++struct device;
++
++int hsan_bosa_guard(struct device *dev, bool verify_reload);
++
++#endif

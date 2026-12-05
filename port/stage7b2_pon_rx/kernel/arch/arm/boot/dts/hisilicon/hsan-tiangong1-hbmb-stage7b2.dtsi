@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+
+&hgpio_mux0 {
+	gpon_sd_pins: gpon-sd-pins {
+		pinctrl-single,pins = <0x00 2>, <0x0c 2>;
+	};
+};
+
+/ {
+	gpon_rx: gpon@51000000 {
+		compatible = "hisilicon,hsan-gpon-rx";
+		reg = <0x51000000 0x101c>,
+		      <0x51001020 0x0c>,
+		      <0x51280000 0x04>,
+		      <0x51880000 0x81000>,
+		      <0x1181920c 0x204>,
+		      <0x11814238 0x2c>,
+		      <0x510a0000 0x10000>,
+		      <0x510b0000 0x10000>,
+		      <0x510d0000 0x10000>;
+		reg-names = "nni-crg", "nni-clock", "sdsif",
+			    "ponlink", "ponlink-fastio", "ponlink-top",
+			    "dgtc-sys", "dgtc-line", "gpon-ext";
+		interrupts = <GIC_SPI 136 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "ploamd";
+		status = "okay";
+	};
+};
+
+&{/bosa-diagnostics/i2c@10106000/optic@51} {
+	hisilicon,gpon-rx = <&gpon_rx>;
+	pinctrl-names = "pon-rx";
+	pinctrl-0 = <&gpon_sd_pins>;
+};

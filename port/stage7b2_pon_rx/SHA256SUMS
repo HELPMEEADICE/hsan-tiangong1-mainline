@@ -1,0 +1,8 @@
+db47f7f4b128a6b2c0d290ece3ac83a4954cd79c9e1f1f5f035fe0f2daf9dfea  build-pon-gpon-rx.py
+2f02dda5e3450fae6a2281525ad5cad99711273d55e985f68daf59802ff90546  kernel/arch/arm/boot/dts/hisilicon/hsan-tiangong1-hbmb-stage7b2.dtsi
+e48bd893da2407eb9f6cd0e3fa479f49071f5be03cd6652c2296c6b4370d255c  kernel/drivers/hwmon/hsan-bosa-ro.c
+6718af8c3b52952d1e4032c34e03aebcdfe9d20eb9779e920fcb4e96eeec2989  kernel/drivers/hwmon/hsan-gpon-mac.h
+0aed64251982e4a2aeb3f6240464c51dfa204ea2a20a78d7700f16fa460125b3  kernel/drivers/hwmon/hsan-gpon-serdes.h
+e3b14e05633d1465f60d13bc9693ddd7b2470dd6023364030a0aeba33e4d623f  kernel/drivers/hwmon/hsan-ponlink-fw.h
+f27008ea2b75da3702e438373284736dab7da06e3702b898ab84b5e68fc61001  kernel-patches/pon-gpon-rx.patch
+2372e7fa4e3844eb9adfbfe9adf547ccd20ef3f479315c613b63af62ab651fb7  qualify-pon-gpon-rx.py

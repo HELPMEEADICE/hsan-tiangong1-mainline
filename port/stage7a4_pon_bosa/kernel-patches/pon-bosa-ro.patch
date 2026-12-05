@@ -1,0 +1,353 @@
+--- a/drivers/hwmon/hsan-bosa-bus.c
++++ b/drivers/hwmon/hsan-bosa-bus.c
+@@ -103,7 +103,7 @@
+ 	ext = readl(gpio + HBMB_GPIO_A_EXT);
+ 	iounmap(gpio);
+ 
+-	if (a2 != HBMB_MUX_GPIO || (ddr & BIT(2)) ||
++	if (a2 != HBMB_MUX_GPIO || (ddr & BIT(2)) || !(ext & BIT(2)) ||
+ 	    a1 != HBMB_MUX_GPIO || (ext & BIT(1))) {
+ 		dev_err(dev, "GPIO gate failed: A[2] mux=%u A[1] mux=%u DDR=%#x EXT=%#x\n",
+ 			a2, a1, ddr, ext);
+--- a/drivers/hwmon/hsan-bosa-ro.c
++++ b/drivers/hwmon/hsan-bosa-ro.c
+@@ -6,6 +6,7 @@
+ #include <linux/i2c.h>
+ #include <linux/int_log.h>
+ #include <linux/math64.h>
++#include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/seq_file.h>
+ #include <linux/unaligned.h>
+@@ -32,6 +33,17 @@
+ #define BOSA_TX_FAULT		BIT(2)
+ #define BOSA_RX_LOS		BIT(1)
+ #define BOSA_DATA_NOT_READY	BIT(0)
++#define BOSA_PASSWORD		0x7b
++#define BOSA_PAGE_SELECT	0x7f
++#define BOSA_CONTROL_PAGE	2
++#define BOSA_T2_REV_CANDIDATE	0x91
++#define BOSA_T2_ACCESS_PROBE	0xa0
++#define BOSA_T2_RX_CONTROLS	0xb6
++#define BOSA_T2_RX_CONTROLS_LEN	12
++#define BOSA_T2_LEGACY_SIGNATURE	0xd1
++#define BOSA_T2_ADC_TEMP	0xe8
++#define BOSA_T2_ADC_RSSI	0xf0
++#define BOSA_T2_ADC_VCC_RX	0xf6
+ 
+ enum bosa_ddm_word {
+ 	BOSA_TEMP,
+@@ -45,6 +57,18 @@
+ struct hsan_bosa {
+ 	struct i2c_client *a2;
+ 	struct i2c_client *a0;
++	struct mutex page_lock;
++	bool cold_adc_available;
++};
++
++struct bosa_adc {
++	u8 revision_candidate;
++	u8 signature_candidate;
++	u8 access_probe[2];
++	u8 rx_controls[BOSA_T2_RX_CONTROLS_LEN];
++	u16 temp;
++	u16 vcc;
++	u16 rssi;
+ };
+ 
+ struct bosa_sample {
+@@ -58,6 +82,8 @@
+ 	bool average;
+ 	int a0_error;
+ 	int a2_error;
++	struct bosa_adc adc;
++	int adc_error;
+ };
+ 
+ static int bosa_read(struct i2c_client *client, u8 reg, u8 *data, u16 len)
+@@ -110,7 +136,7 @@
+ 	if (before < 0)
+ 		return before;
+ 	if (!(before & BOSA_SOFT_DISABLED)) {
+-		/* Preserve neighbouring bits. This is the only data write. */
++		/* Preserve neighbouring bits and assert software TX disable. */
+ 		command[1] = before | BOSA_SOFT_DISABLED;
+ 		ret = i2c_master_send(client, command, sizeof(command));
+ 		if (ret != sizeof(command))
+@@ -128,6 +154,136 @@
+ 	return 0;
+ }
+ 
++static int bosa_check_page(struct i2c_client *client, u8 expected)
++{
++	u8 actual;
++	int ret;
++
++	ret = bosa_read(client, BOSA_PAGE_SELECT, &actual, 1);
++	if (ret)
++		return ret;
++	return actual == expected ? 0 : -EIO;
++}
++
++static int bosa_select_page(struct i2c_client *client, bool control)
++{
++	u8 value = control ? BOSA_CONTROL_PAGE : 0;
++	int ret;
++
++	ret = bosa_locked_status(client);
++	if (ret < 0)
++		return ret;
++	ret = i2c_smbus_write_byte_data(client, BOSA_PAGE_SELECT, value);
++	return ret ?: bosa_check_page(client, value);
++}
++
++static int bosa_password(struct i2c_client *client, const u8 (*key)[4])
++{
++	int byte, ret;
++
++	ret = bosa_locked_status(client);
++	if (ret < 0)
++		return ret;
++	for (byte = 0; byte < ARRAY_SIZE(*key); byte++) {
++		ret = i2c_smbus_write_byte_data(client, BOSA_PASSWORD + byte, (*key)[byte]);
++		if (ret)
++			return ret;
++	}
++	ret = bosa_locked_status(client);
++	return ret < 0 ? ret : 0;
++}
++
++static const u8 bosa_oem_key[4] = { 0x0a, 0x0d, 0x0f, 0x0d };
++static const u8 bosa_por_key[4] = { 0xff, 0xff, 0xff, 0xff };
++static const u8 bosa_pw0[4];
++
++static int bosa_open_control(struct i2c_client *client, const u8 (*key)[4],
++			    struct bosa_adc *adc)
++{
++	int ret;
++
++	ret = bosa_password(client, key);
++	if (!ret)
++		ret = bosa_select_page(client, true);
++	if (!ret)
++		ret = bosa_read(client, BOSA_T2_ACCESS_PROBE, adc->access_probe,
++				sizeof(adc->access_probe));
++	if (ret)
++		return ret;
++	return get_unaligned_be16(adc->access_probe) == 0xffff ? -EACCES : 0;
++}
++
++static int bosa_adc_word(struct i2c_client *client, u8 reg, u16 *value)
++{
++	u8 data[2];
++	int ret;
++
++	ret = bosa_read(client, reg, data, sizeof(data));
++	if (!ret)
++		*value = get_unaligned_be16(data);
++	return ret;
++}
++
++static int bosa_collect_adc(struct i2c_client *client, struct bosa_adc *adc)
++{
++	int ret, restore, relock, status;
++
++	status = bosa_locked_status(client);
++	if (status < 0)
++		return status;
++	ret = bosa_check_page(client, 0);
++	if (ret)
++		return ret;
++	ret = bosa_open_control(client, &bosa_oem_key, adc);
++	if (ret == -EACCES)
++		ret = bosa_open_control(client, &bosa_por_key, adc);
++	if (!ret)
++		ret = bosa_read(client, BOSA_T2_REV_CANDIDATE, &adc->revision_candidate, 1);
++	if (!ret)
++		ret = bosa_read(client, BOSA_T2_RX_CONTROLS, adc->rx_controls,
++				sizeof(adc->rx_controls));
++	if (!ret)
++		ret = bosa_read(client, BOSA_T2_LEGACY_SIGNATURE, &adc->signature_candidate, 1);
++	if (!ret)
++		ret = bosa_adc_word(client, BOSA_T2_ADC_TEMP, &adc->temp);
++	if (!ret)
++		ret = bosa_adc_word(client, BOSA_T2_ADC_RSSI, &adc->rssi);
++	if (!ret)
++		ret = bosa_adc_word(client, BOSA_T2_ADC_VCC_RX, &adc->vcc);
++
++	restore = bosa_select_page(client, false);
++	relock = bosa_password(client, &bosa_pw0);
++	status = bosa_locked_status(client);
++	if (restore || relock || status < 0) {
++		dev_err(&client->dev,
++			"table 2 cleanup failed: selector=%d PW0=%d shutdown=%d\n",
++			restore, relock, status < 0 ? status : 0);
++		return restore ?: relock ?: status;
++	}
++	return ret;
++}
++
++/* Semtech GN25L95 family ADC code layout and nominal transfer functions. */
++static bool bosa_adc_temp_valid(const struct bosa_adc *adc)
++{
++	return !(adc->temp & 0x803f);
++}
++
++static bool bosa_adc_vcc_valid(const struct bosa_adc *adc)
++{
++	return !(adc->vcc & 0x007f) && adc->vcc;
++}
++
++static int bosa_adc_temp_mc(const struct bosa_adc *adc)
++{
++	return (int)DIV_ROUND_CLOSEST_ULL((u64)adc->temp * 192300, 32768) - 53700;
++}
++
++static unsigned int bosa_adc_vcc_uv(const struct bosa_adc *adc)
++{
++	return DIV_ROUND_CLOSEST_ULL((u64)adc->vcc * 4000000, 65536);
++}
++
+ static u8 bosa_checksum(const u8 *data, size_t len)
+ {
+ 	u8 sum = 0;
+@@ -143,6 +299,7 @@
+ 	u8 mode;
+ 	int status;
+ 
++	guard(mutex)(&bosa->page_lock);
+ 	status = bosa_locked_status(bosa->a2);
+ 	if (status < 0)
+ 		return status;
+@@ -150,6 +307,8 @@
+ 	sample->a2_error = bosa_read(bosa->a2, 0, sample->a2,
+ 				    sample->ddm_ready ? sizeof(sample->a2) : BOSA_DDM_START);
+ 	sample->a0_error = bosa_read(bosa->a0, 0, sample->a0, sizeof(sample->a0));
++	sample->adc_error = bosa->cold_adc_available ? bosa_collect_adc(bosa->a2, &sample->adc)
++						   : -ENODATA;
+ 	status = bosa_locked_status(bosa->a2);
+ 	if (status < 0)
+ 		return status;
+@@ -187,6 +346,34 @@
+ 		seq_printf(s, "%s_power_millidbm=below_floor\n", name);
+ }
+ 
++static void bosa_print_adc(struct seq_file *s, const struct bosa_sample *sample)
++{
++	const struct bosa_adc *adc = &sample->adc;
++	u8 bb = adc->rx_controls[0xbb - BOSA_T2_RX_CONTROLS];
++	bool sd = sample->status & BOSA_RX_LOS;
++
++	if (sample->adc_error) {
++		seq_printf(s, "table2_adc_error=%d\n", sample->adc_error);
++		return;
++	}
++	seq_printf(s, "table2_revision_candidate=0x%02x\ntable2_access_probe=%2phN\n",
++		   adc->revision_candidate, adc->access_probe);
++	seq_printf(s, "table2_d1_candidate=0x%02x\n", adc->signature_candidate);
++	seq_printf(s, "table2_b6_c1=%12phN\ntemperature_adc=0x%04x\nvcc_rx_adc=0x%04x\n"
++		   "rx_rssi_adc=0x%04x\n",
++		   adc->rx_controls, adc->temp, adc->vcc, adc->rssi);
++	seq_puts(s, "adc_scaling=gn25l95_family_nominal\n");
++	if (bosa_adc_temp_valid(adc))
++		seq_printf(s, "temperature_adc_millicelsius=%d\n", bosa_adc_temp_mc(adc));
++	if (bosa_adc_vcc_valid(adc))
++		seq_printf(s, "vcc_rx_adc_microvolts=%u\n", bosa_adc_vcc_uv(adc));
++	seq_printf(s, "rx_sd_raw=%u\nlos_board_active_low=%u\n", sd, !sd);
++	if (!sample->a0_error && bb == 0x89 &&
++	    (sample->a0[BOSA_A0_OPTIONS] & (BOSA_LOS_INVERTED | BOSA_LOS_NORMAL)) ==
++	    BOSA_LOS_INVERTED && !sample->a0_valid)
++		seq_printf(s, "los=%u\nlos_source=hbmb_fac_matching_bb_and_a0_polarity\n", !sd);
++}
++
+ static int bosa_ddm_show(struct seq_file *s, void *unused)
+ {
+ 	struct hsan_bosa *bosa = s->private;
+@@ -201,12 +388,14 @@
+ 		return ret;
+ 
+ 	seq_puts(s, "board_optic_profile=GN25L95D\nsilicon_id=unavailable\n");
+-	seq_printf(s, "gpio_a2_mux=1\ngpio_a2_direction=input\nsoft_tx_disable=1\na2_status=0x%02x\n",
++	seq_printf(s, "gpio_a2_mux=1\ngpio_a2_direction=input\ngpio_a2_level=1\n"
++		   "soft_tx_disable=1\na2_status=0x%02x\n",
+ 		   sample.status);
+ 	seq_printf(s, "tx_disable_pin_raw=%u\nrx_los_pin_raw=%u\ntx_fault_pin_raw=%u\n",
+ 		   !!(sample.status & BOSA_TX_DISABLE_PIN),
+ 		   !!(sample.status & BOSA_RX_LOS), !!(sample.status & BOSA_TX_FAULT));
+ 	seq_printf(s, "ddm_ready=%u\n", sample.ddm_ready);
++	bosa_print_adc(s, &sample);
+ 	if (sample.a0_error) {
+ 		seq_printf(s, "a0_error=%d\n", sample.a0_error);
+ 	} else {
+@@ -237,6 +426,8 @@
+ 	rx = bosa_word(&sample, BOSA_RX_POWER);
+ 	seq_printf(s, "raw_ddm=%04x %04x %04x %04x %04x\n",
+ 		   (u16)temp, vcc, bias, tx, rx);
++	if (!bias && !tx)
++		seq_puts(s, "tx_bias_zero_code=1\ntx_power_zero_code=1\n");
+ 	if (!sample.internal || !sample.a2_valid) {
+ 		seq_puts(s, "conversion=unverified_calibration\n");
+ 		return 0;
+@@ -259,11 +450,12 @@
+ 	u8 data[256];
+ 	int status, ret, offset;
+ 
++	guard(mutex)(&bosa->page_lock);
+ 	status = bosa_locked_status(bosa->a2);
+ 	if (status < 0)
+ 		return status;
+ 
+-	/* The A2 upper half shows the selected page. Never change the selector. */
++	/* Diagnostic snapshots restore page 0 under the same lock. */
+ 	ret = bosa_read(client, 0, data, 128);
+ 	if (ret)
+ 		return ret;
+@@ -313,6 +505,20 @@
+ 	ret = bosa_collect(bosa, &sample);
+ 	if (ret)
+ 		return ret;
++	if (!sample.adc_error && type == hwmon_temp && bosa_adc_temp_valid(&sample.adc)) {
++		*value = bosa_adc_temp_mc(&sample.adc);
++		return 0;
++	}
++	if (!sample.adc_error && type == hwmon_in && bosa_adc_vcc_valid(&sample.adc)) {
++		*value = DIV_ROUND_CLOSEST(bosa_adc_vcc_uv(&sample.adc), 1000);
++		return 0;
++	}
++	if (!sample.a2_error && sample.ddm_ready &&
++	    ((type == hwmon_curr && !bosa_word(&sample, BOSA_TX_BIAS)) ||
++	     (type == hwmon_power && !channel && !bosa_word(&sample, BOSA_TX_POWER)))) {
++		*value = 0;
++		return 0;
++	}
+ 	if (sample.a2_error || sample.a0_error)
+ 		return sample.a2_error ?: sample.a0_error;
+ 	if (!sample.ddm_ready || !sample.internal || !sample.a2_valid)
+@@ -386,6 +592,7 @@
+ 	struct device *dev = &client->dev;
+ 	struct hsan_bosa *bosa;
+ 	struct device *hwmon;
++	struct bosa_adc adc = {};
+ 	int ret;
+ 
+ 	ret = hsan_bosa_guard(dev, false);
+@@ -402,6 +609,19 @@
+ 	if (!bosa)
+ 		return -ENOMEM;
+ 	bosa->a2 = client;
++	mutex_init(&bosa->page_lock);
++	ret = bosa_collect_adc(client, &adc);
++	if (ret)
++		dev_warn(dev, "table 2 cold ADC unavailable: %d\n", ret);
++	else {
++		bosa->cold_adc_available = true;
++		dev_info(dev,
++			 "table 2 restored to page 0/PW0, GPIO A[2] input high, soft TX_DISABLE=1, revision candidate=%#04x\n",
++			 adc.revision_candidate);
++	}
++	ret = bosa_locked_status(client);
++	if (ret < 0)
++		return dev_err_probe(dev, ret, "A2 soft TX_DISABLE after table 2 access\n");
+ 	bosa->a0 = i2c_new_ancillary_device(client, "a0", BOSA_A0_ADDR);
+ 	if (IS_ERR(bosa->a0))
+ 		return dev_err_probe(dev, PTR_ERR(bosa->a0), "A0 client unavailable\n");

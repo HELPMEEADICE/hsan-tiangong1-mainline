@@ -26,6 +26,9 @@ Stage 6p–6u 记录 HE80 性能对照、DFS 门控、雷达消息处理和 HE16
 
 Stage 6v 将动态硬件卸载扩展至最多 64 对 IPv4 TCP／UDP 流，并验证多流生命周期和满表回退。HE160 P8 下行一次实测 739.077 Mb/s；吞吐波动、真实雷达及跨重启停用期限仍待进一步验证。
 
+Stage 7a–7b-2 推进 PON/BOSA 只读诊断与 GPON 接收：无光纤 RAM 台架完成冷态门控、接收初始化及无线卸载回归；插纤接收、实时 CDR 锁定和发射安全仍待独立验证。
+
+- [Stage 7 PON/BOSA 与 GPON 接收实验](docs/stage7-pon.md)
 - [Stage 6v 多流硬件卸载与实机结果](docs/stage6v-multiflow.md)
 - [Stage 6p–6u 性能与 HE160 实验](docs/stage6u-he160.md)
 - [Stage 6n–6o 动态卸载与实机结果](docs/stage6o-hw-offload.md)

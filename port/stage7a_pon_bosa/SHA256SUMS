@@ -1,0 +1,7 @@
+4d074e5c024a49756c9e038145e1ed9d946b10a7b256d71e2be643c4439edf56  archive.py
+07bd22bb6be08042be4fef50c2048ed98fa07d57a9e424056ca2acd96593c0f5  build-pon-bosa.py
+dc831ef030438d6b99d31c273bd4297db6f5c877fe9fb70e7962797bce84addc  kernel/arch/arm/boot/dts/hisilicon/hsan-tiangong1-hbmb-stage7a.dtsi
+dc75241a43b5e9b92026d3e84dce430ddcfa59447f20e1898ab94830b5979cf0  kernel/drivers/hwmon/hsan-bosa-ro.c
+e3e0095acd6c4c91b1af26caf4a702686db05641b25849ffcc2dd3f2c9486838  kernel-patches/pon-bosa-ro-1.patch
+24557a747063bfa8954b8c050b286d049777a771d177bdaac1b1f996ddec7ccd  kernel-patches/pon-bosa-ro.patch
+d1acd06f26cee194d38f8c70f9f51a330c87c0a8278c3d697f3e3998715f2388  verify-images.py

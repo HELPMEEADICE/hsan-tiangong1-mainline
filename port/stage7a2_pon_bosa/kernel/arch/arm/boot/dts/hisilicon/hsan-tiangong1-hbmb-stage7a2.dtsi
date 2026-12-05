@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <dt-bindings/clock/hisilicon,hsan-crg.h>
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+#include <dt-bindings/reset/hisilicon,hsan-crg.h>
+
+&hgpio_mux0 {
+	bosa_lock_pins: bosa-lock-pins {
+		pinctrl-single,pins = <0x04 1>, <0x08 1>;
+	};
+
+	bosa_i2c0_pins: bosa-i2c0-pins {
+		pinctrl-single,pins = <0x10 2>, <0x14 2>;
+	};
+};
+
+/ {
+	bosa_i2c: i2c@10106000 {
+		compatible = "snps,designware-i2c";
+		reg = <0x10106000 0x1000>;
+		interrupts = <GIC_SPI 19 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&crg HSAN_CLK_I2C0>;
+		resets = <&crg HSAN_RST_I2C0>;
+		clock-frequency = <100000>;
+		i2c-sda-hold-time-ns = <500>;
+		i2c-sda-falling-time-ns = <975>;
+		i2c-scl-falling-time-ns = <255>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&bosa_i2c0_pins>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "disabled";
+
+		optic@51 {
+			compatible = "hisilicon,tiangong1-gn25l95d-monitor";
+			reg = <0x51>;
+			pinctrl-names = "optical-lock";
+			pinctrl-0 = <&bosa_lock_pins>;
+			bob-power-gpios = <&gpio0 1 GPIO_ACTIVE_LOW>;
+			/* A[2] output polarity is required to provide tx-off-gpios. */
+			status = "disabled";
+		};
+	};
+};
