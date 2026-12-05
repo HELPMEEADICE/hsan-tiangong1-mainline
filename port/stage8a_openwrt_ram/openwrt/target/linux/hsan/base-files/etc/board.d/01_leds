@@ -1,0 +1,18 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+
+. /lib/functions/system.sh
+. /lib/functions/uci-defaults.sh
+
+board_config_update
+
+case "$(board_name)" in
+	hsan,tiangong1-hbmb)
+		ucidef_set_led_default power Power hbmb:power 1
+		ucidef_set_led_default pon PON hbmb:pon 0
+		ucidef_set_led_default los LOS hbmb:los 0
+		ucidef_set_led_netdev wlan WLAN hbmb:wlan wlan0 'link tx rx'
+		;;
+esac
+
+board_config_flush

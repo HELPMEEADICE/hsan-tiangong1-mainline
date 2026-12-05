@@ -39,3 +39,7 @@ port/stage6u_he160/** -text whitespace=cr-at-eol
 port/stage6u_he160/**/*.patch whitespace=cr-at-eol,-blank-at-eol,-blank-at-eof,-space-before-tab
 port/stage6v_multiflow/** -text whitespace=cr-at-eol
 port/stage6v_multiflow/**/*.patch whitespace=cr-at-eol,-blank-at-eol,-blank-at-eof,-space-before-tab
+
+# Preserve Stage 8a source snapshots and their SHA-256 manifest.
+port/stage8a_openwrt_ram/** -text whitespace=cr-at-eol
+port/stage8a_openwrt_ram/**/*.patch whitespace=cr-at-eol,-blank-at-eol,-blank-at-eof,-space-before-tab

@@ -1,0 +1,16 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+
+. /lib/functions/system.sh
+. /lib/functions/uci-defaults.sh
+
+board_config_update
+
+case "$(board_name)" in
+	hsan,tiangong1-hbmb)
+		ucidef_set_interface wired device eth1 protocol static ipaddr 192.168.6.253 netmask 255.255.255.0
+		ucidef_set_interface wlan device wlan0 protocol static ipaddr 192.168.77.1 netmask 255.255.255.0
+		;;
+esac
+
+board_config_flush

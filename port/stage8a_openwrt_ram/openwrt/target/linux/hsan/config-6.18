@@ -1,0 +1,12 @@
+# Merge the sealed Stage 7b-2 config before applying these Stage 8a options.
+CONFIG_BLK_DEV_INITRD=y
+CONFIG_DEVTMPFS=y
+CONFIG_DEVTMPFS_MOUNT=y
+# CONFIG_JFFS2_FS is not set
+CONFIG_LEDS_TRIGGER_NETDEV=y
+# CONFIG_MTD_BLOCK is not set
+CONFIG_MTD_BLOCK_RO=y
+# CONFIG_MTD_UBI is not set
+CONFIG_OVERLAY_FS=y
+CONFIG_TMPFS=y
+# CONFIG_UBIFS_FS is not set

@@ -1,0 +1,10 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+
+START=95
+
+boot() {
+	[ ! -f /etc/rc.local ] || sh /etc/rc.local
+	. /etc/diag.sh
+	set_state done
+}

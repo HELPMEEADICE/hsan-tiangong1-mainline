@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+hsan_mount_ram_config() {
+	mount -t tmpfs -o mode=0700,nosuid,nodev,noexec tmpfs /overlay || return 1
+	if grep -qw overlay /proc/filesystems; then
+		mkdir -p /overlay/etc-config/upper /overlay/etc-config/work || return 1
+		mount -t overlay -o nosuid,nodev,noexec,lowerdir=/etc/config,upperdir=/overlay/etc-config/upper,workdir=/overlay/etc-config/work overlay /etc/config || return 1
+	else
+		mkdir -p /overlay/etc-config || return 1
+		cp -a /etc/config/. /overlay/etc-config/ || return 1
+		mount -o bind /overlay/etc-config /etc/config || return 1
+	fi
+	touch /overlay/.hsan-stage8a
+}
+
+hsan_ram_preinit() {
+	if ! hsan_mount_ram_config; then
+		echo 'HSAN: RAM configuration mount failed, entering console recovery' >/dev/console
+		exec /bin/sh </dev/console >/dev/console 2>&1
+	fi
+	boot_run_hook preinit_mount_root
+}
+
+boot_hook_add preinit_main hsan_ram_preinit

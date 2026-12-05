@@ -1,0 +1,30 @@
+--- a/watchdog.c
++++ b/watchdog.c
+@@ -31,7 +31,7 @@
+ static struct uloop_timeout wdt_timeout;
+ static int wdt_fd = -1;
+ static int wdt_drv_timeout = 30;
+-static int wdt_frequency = 5;
++static int wdt_frequency = 1;
+ static bool wdt_magicclose = false;
+ 
+ void watchdog_ping(void)
+@@ -190,13 +190,17 @@
+ 
+ void watchdog_init(int preinit)
+ {
++	int timeout;
++
+ 	wdt_timeout.cb = watchdog_timeout_cb;
+ 
+ 	if (watchdog_open(!preinit) < 0)
+ 		return;
+ 
+ 	LOG("- watchdog -\n");
+-	watchdog_set_drv_timeout();
++	/* Retain the timeout already programmed by the HBMB bootloader. */
++	if (!ioctl(wdt_fd, WDIOC_GETTIMEOUT, &timeout))
++		wdt_drv_timeout = timeout;
+ 	watchdog_timeout_cb(&wdt_timeout);
+ 
+ 	DEBUG(4, "Opened watchdog with timeout %ds\n", watchdog_timeout(0));

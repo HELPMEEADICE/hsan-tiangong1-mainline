@@ -1,0 +1,15 @@
+--- a/package/network/services/hostapd/Config.in
++++ b/package/network/services/hostapd/Config.in
+@@ -33,10 +33,12 @@ config WPA_WOLFSSL
+ 
+ config DRIVER_11AC_SUPPORT
+ 	bool
++	default y if TARGET_hsan
+ 	default n
+ 
+ config DRIVER_11AX_SUPPORT
+ 	bool
++	default y if TARGET_hsan
+ 	default n
+ 	select WPA_MBO_SUPPORT
+ 

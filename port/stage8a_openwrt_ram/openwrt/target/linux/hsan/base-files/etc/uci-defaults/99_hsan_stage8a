@@ -1,0 +1,10 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+
+[ -f /overlay/.hsan-stage8a ] || exit 1
+[ "$(board_name)" = 'hsan,tiangong1-hbmb' ] || exit 1
+
+uci -q del_list network.wired.ipaddr='192.0.2.1/24'
+uci -q add_list network.wired.ipaddr='192.0.2.1/24' || exit 1
+uci -q commit network || exit 1
+cp /etc/hsan-stage8a/firewall /etc/hsan-stage8a/dhcp /etc/config/

@@ -1,0 +1,20 @@
+Subject: [PATCH] nl80211: allow hostapd on AP-only wiphys
+
+The HSAN cfg80211 driver supports AP operation without advertising STA
+authentication, association or connect commands. Keep the nl80211 capability
+check for STA operation and allow hostapd to use an AP-capable wiphy.
+
+Ported from the qualified HBMB Stage 7b-2 hostapd patch.
+
+--- a/src/drivers/driver_nl80211_capa.c
++++ b/src/drivers/driver_nl80211_capa.c
+@@ -1226,7 +1226,8 @@
+ 
+ 	if (info->auth_supported)
+ 		drv->capa.flags |= WPA_DRIVER_FLAGS_SME;
+-	else if (!info->connect_supported) {
++	else if (!info->connect_supported &&
++		 !(drv->hostapd && (drv->capa.flags & WPA_DRIVER_FLAGS_AP))) {
+ 		wpa_printf(MSG_INFO, "nl80211: Driver does not support "
+ 			   "authentication/association or connect commands");
+ 		info->error = 1;

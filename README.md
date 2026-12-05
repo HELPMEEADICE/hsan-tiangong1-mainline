@@ -28,6 +28,9 @@ Stage 6v 将动态硬件卸载扩展至最多 64 对 IPv4 TCP／UDP 流，并验
 
 Stage 7a–7b-2 推进 PON/BOSA 只读诊断与 GPON 接收：无光纤 RAM 台架完成冷态门控、接收初始化及无线卸载回归；插纤接收、实时 CDR 锁定和发射安全仍待独立验证。
 
+Stage 8a 完成 OpenWrt 25.12.0 纯 RAM 启动，并在实机验证 UCI 无线、firewall4 硬件卸载与只读 NAND 审计。构建和复测依赖此前封存的构建输入及台架环境。
+
+- [Stage 8a OpenWrt RAM 构建与实机结果](docs/stage8a-openwrt.md)
 - [Stage 7 PON/BOSA 与 GPON 接收实验](docs/stage7-pon.md)
 - [Stage 6v 多流硬件卸载与实机结果](docs/stage6v-multiflow.md)
 - [Stage 6p–6u 性能与 HE160 实验](docs/stage6u-he160.md)
