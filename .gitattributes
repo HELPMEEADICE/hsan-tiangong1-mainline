@@ -17,3 +17,9 @@ port/stage6j_hw_offload/*.patch whitespace=cr-at-eol,-blank-at-eol,-blank-at-eof
 port/stage6k_hw_offload/*.patch whitespace=cr-at-eol,-blank-at-eol,-blank-at-eof,-space-before-tab
 port/stage6l_hw_offload/woe/verify-woe-tx.py whitespace=cr-at-eol,-blank-at-eof
 port/stage6m_hw_offload/woe/verify-woe-tx.py whitespace=cr-at-eol,-blank-at-eof
+
+# Preserve Stage 6n/6o source snapshots and checksums.
+port/stage6n_hw_offload/** -text whitespace=cr-at-eol
+port/stage6o_hw_offload/** -text whitespace=cr-at-eol
+port/stage6n_hw_offload/**/*.patch whitespace=cr-at-eol,-blank-at-eol,-blank-at-eof,-space-before-tab
+port/stage6o_hw_offload/**/*.patch whitespace=cr-at-eol,-blank-at-eol,-blank-at-eof,-space-before-tab

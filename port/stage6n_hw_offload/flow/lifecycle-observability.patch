@@ -1,0 +1,25 @@
+--- a/kernel/drivers/net/wireless/hisilicon/hsan-wifi/woe-owner.c
++++ b/kernel/drivers/net/wireless/hisilicon/hsan-wifi/woe-owner.c
+@@ -1594,8 +1594,8 @@
+ 		if (hsan_woe_canary_queues_empty(&before) && hsan_woe_canary_queues_empty(&after) &&
+ 		    hsan_woe_canary_same_tx(&before, &after)) {
+ 			dev_info(owner->wlan,
+-				 "WOE flowtable drain Quark 2=%08x consumed=%llu Quark 5=%08x consumed=%llu BA=%#x\n",
+-				 trace[0].final_scratch, trace[0].consumed_ns,
++				 "WOE flowtable cookie=%llu drain Quark 2=%08x consumed=%llu Quark 5=%08x consumed=%llu BA=%#x\n",
++				 owner->ft_hw.cookie, trace[0].final_scratch, trace[0].consumed_ns,
+ 				 trace[1].final_scratch, trace[1].consumed_ns, after.ba_producer);
+ 			return 0;
+ 		}
+@@ -1661,6 +1661,11 @@
+ 			.packets = packets - hw->packets[direction],
+ 			.bytes = bytes - hw->bytes[direction],
+ 		};
++		if (stats->packets)
++			dev_info(owner->wlan,
++				 "WOE flowtable cookie=%llu stats direction=%u frames=%llu raw_octets=%llu delta_frames=%llu delta_raw_octets=%llu\n",
++				 hw->cookie, direction ^ hw->first_direction, packets, bytes,
++				 stats->packets, stats->bytes);
+ 		hw->packets[direction] = packets;
+ 		hw->bytes[direction] = bytes;
+ 	}

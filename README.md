@@ -20,6 +20,9 @@ Stage 6g 在原厂 5.10 纯 RAM 环境验证了 5 GHz HE80 ↔ 千兆 LAN 双向
 
 Stage 6h–6m 推进主线静态 NAPT／IFC／WOE 转发：5 GHz HE80 双向各 100 MiB 的一次实测为上行 97.296、下行 491.587 Mb/s，双向 SHA-256 一致。标准 nftables 动态硬件卸载尚未完成实机验收。
 
+Stage 6n–6o 实现标准 nftables 动态硬件流，并修正 RX BA 邮箱字序及普通流退役对站点重排状态的影响。5 GHz HE80 动态卸载连续三轮上行 274.356–296.403 Mb/s、下行 373.814–456.431 Mb/s；生命周期严格验收仍有一项命令消费条件待闭环。
+
+- [Stage 6n–6o 动态卸载与实机结果](docs/stage6o-hw-offload.md)
 - [Stage 6h–6m 硬件转发进展与限制](docs/stage6m-hw-offload.md)
 - [Stage 6g 原厂 WOE 对照、WID 2007 与主线 IFC 预检](docs/stage6g-hw-offload.md)
 - [Stage 6f 5 GHz 性能、ADDBA 对照与复测](docs/stage6f-wifi.md)

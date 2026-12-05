@@ -1,0 +1,40 @@
+--- a/drivers/net/wireless/hisilicon/hsan-wifi/woe-owner.c
++++ b/drivers/net/wireless/hisilicon/hsan-wifi/woe-owner.c
+@@ -1657,28 +1657,24 @@
+ 
+ static int hsan_woe_ft_drain(struct hsan_woe *owner)
+ {
+-	struct hsan_woe_flush_trace trace[HSAN_WOE_FLUSH_COMMANDS];
+ 	struct hsan_woe_retire_sample after;
+ 	int ret;
+ 
+-	/* With the pair withdrawn, let the MAC consume the queued tail first.
+-	 * The Quark flush can release a tail the MAC has not yet consumed.
++	/* IFC/NAPT are withdrawn. Let MAC, release and BA cursors converge.
++	 * Quark 2 retires the entire user's RX reorder state. The live STA
++	 * still owns this BA session, its PTK and its persistent DMA pools.
+ 	 */
+-	ret = hsan_woe_ft_wait_quiet(owner, &after, "flowtable pre-flush deadline");
++	ret = hsan_woe_ft_wait_quiet(owner, &after, "flowtable drain deadline");
+ 	if (ret)
+ 		return ret;
+-	ret = hsan_woe_flush_user(&owner->mailbox, 0, 0, owner->station.msdu_addr, trace);
++	ret = hsan_woe_watchdog_ready(owner);
+ 	if (ret)
+ 		return ret;
+-	dev_info(owner->wlan, "WOE flowtable cookie=%llu Quark commands consumed at %llu/%llu\n",
+-		 owner->ft_hw.cookie, trace[0].consumed_ns, trace[1].consumed_ns);
+-	ret = hsan_woe_ft_wait_quiet(owner, &after, "flowtable post-flush deadline");
+-	if (ret)
+-		return ret;
++	if (readl(owner->mailbox.scratch1))
++		return -EBUSY;
+ 	dev_info(owner->wlan,
+-		 "WOE flowtable cookie=%llu drain Quark 2=%08x consumed=%llu Quark 5=%08x consumed=%llu BA=%#x\n",
+-		 owner->ft_hw.cookie, trace[0].final_scratch, trace[0].consumed_ns,
+-		 trace[1].final_scratch, trace[1].consumed_ns, after.ba_producer);
++		 "WOE flowtable cookie=%llu MAC/release/BA drain Quark scratch=00000000 BA=%#x station retained\n",
++		 owner->ft_hw.cookie, after.ba_producer);
+ 	return 0;
+ }
+ 

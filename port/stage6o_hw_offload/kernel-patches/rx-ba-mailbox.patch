@@ -1,0 +1,14 @@
+--- a/drivers/net/wireless/hisilicon/hsan-wifi/woe-owner.c
++++ b/drivers/net/wireless/hisilicon/hsan-wifi/woe-owner.c
+@@ -1110,8 +1110,9 @@ int hsan_woe_rx_ba(struct device *wlan, u16 main_peer, u8 tid, u16 ssn, u16 window)
+ 		goto out;
+ 	if (window) {
+ 		command = 0x10000;
+-		payload[6] = (u32)window << 16 | (u32)tid << 4;
+-		payload[7] = ssn;
++		/* The stock XOE transport reverses the host mailbox words. */
++		payload[0] = ssn;
++		payload[1] = (u32)window << 16 | (u32)tid << 4;
+ 	} else {
+ 		command = 0x11000 | (u32)tid << 9;
+ 	}
