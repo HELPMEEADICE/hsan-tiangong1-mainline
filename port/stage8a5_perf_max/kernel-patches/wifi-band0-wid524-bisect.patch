@@ -1,0 +1,19 @@
+--- a/drivers/net/wireless/hisilicon/hsan-wifi/boot.c
++++ b/drivers/net/wireless/hisilicon/hsan-wifi/boot.c
+@@ -4182,16 +4182,6 @@
+ 		err = tg1_configure_vap(wifi, wifi->ap_id, TG1_CFG_STA_NSS, nss, sizeof(nss));
+ 		if (err)
+ 			return err;
+-	} else if (rates[2] && tg1_band0_he20_2ss_enabled(wifi) &&
+-		   wifi->ap_chandef.width == NL80211_CHAN_WIDTH_20) {
+-		streams = tg1_two_stream_nss(get_unaligned_le16(rates + 21),
+-					     get_unaligned_le16(rates + 23));
+-		memcpy(nss, rates, sizeof(u16));
+-		nss[2] = streams - 1;
+-		nss[3] = streams - 1;
+-		err = tg1_configure_vap(wifi, wifi->ap_id, TG1_CFG_STA_NSS, nss, sizeof(nss));
+-		if (err)
+-			return err;
+ 	}
+ 	return tg1_configure_vap(wifi, wifi->ap_id, TG1_CFG_STA_RATES, rates, TG1_STA_RATE_LEN);
+ }

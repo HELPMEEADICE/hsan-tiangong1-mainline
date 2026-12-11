@@ -1,0 +1,66 @@
+--- a/drivers/net/wireless/hisilicon/hsan-wifi/boot.c
++++ b/drivers/net/wireless/hisilicon/hsan-wifi/boot.c
+@@ -4232,6 +4232,50 @@
+ 	return err;
+ }
+ 
++static bool tg1_band0_sta_info;
++module_param_named(band0_sta_info, tg1_band0_sta_info, bool, 0444);
++MODULE_PARM_DESC(band0_sta_info, "Sync stock WID 2001 at association for the captured Band 0 AX211");
++
++static int tg1_sync_band0_sta_info(struct tg1_wifi *wifi, const u8 *mac,
++				 const struct station_parameters *params, const u8 *rates)
++{
++	static const u8 ax211[ETH_ALEN] = { 0x70, 0x1a, 0xb8, 0xe7, 0x15, 0x3a };
++	const struct cfg80211_chan_def *chandef = &wifi->ap_chandef;
++	const struct ieee80211_ht_cap *ht = params->link_sta_params.ht_capa;
++	u8 user_info[16] = {
++		[4] = TG1_PROTOCOL_HE,
++		[5] = TG1_PROTOCOL_HE,
++		[6] = TG1_PROTOCOL_HE,
++		[11] = 1,
++	};
++	u16 id = get_unaligned_le16(rates);
++	int err;
++
++	if (!tg1_band0_he20_2ss_enabled(wifi) ||
++	    chandef->chan->band != NL80211_BAND_2GHZ || chandef->chan->hw_value != 6 ||
++	    chandef->width != NL80211_CHAN_WIDTH_20 || !ether_addr_equal(mac, ax211) ||
++	    !(params->sta_flags_set & BIT(NL80211_STA_FLAG_WME)) ||
++	    (params->sta_flags_set & (BIT(NL80211_STA_FLAG_MFP) | BIT(NL80211_STA_FLAG_AUTHORIZED))) ||
++	    !rates[2] || get_unaligned_le16(rates + 21) != TG1_HE_MCS_2SS_0_11 ||
++	    get_unaligned_le16(rates + 23) != TG1_HE_MCS_2SS_0_11)
++		return 0;
++
++	if (!ht || FIELD_GET(IEEE80211_HT_AMPDU_PARM_FACTOR, ht->ampdu_params_info) != 3 ||
++	    FIELD_GET(IEEE80211_HT_AMPDU_PARM_DENSITY, ht->ampdu_params_info) != 5) {
++		dev_info_ratelimited(wifi->dev, "WID 2001 peer %u skipped (HT A-MPDU parameters %#x)\n",
++				     id, ht ? ht->ampdu_params_info : 0);
++		return 0;
++	}
++
++	user_info[2] = 3;
++	user_info[3] = 5;
++	put_unaligned_le16(id, user_info);
++	err = tg1_configure_vap(wifi, wifi->ap_id, TG1_CFG_STA_INFO, user_info, sizeof(user_info));
++	if (!err)
++		dev_info(wifi->dev, "WID 2001 submitted for Band 0 HE20 peer %u before station rates\n", id);
++	return err;
++}
++
+ static int tg1_add_sta(struct wiphy *wiphy, struct net_device *netdev, const u8 *mac,
+ 			struct station_parameters *params)
+ {
+@@ -4285,7 +4329,11 @@
+ 	mutex_lock(&wifi->chip->state_lock);
+ 	err = tg1_send_sync(wifi, frame, sizeof(frame));
+ 	if (!err) {
+-		err = tg1_sync_sta_rates(wifi, rates);
++		/* The stock association state precedes WID 2005 and the final WID 2002. */
++		if (tg1_band0_sta_info)
++			err = tg1_sync_band0_sta_info(wifi, mac, params, rates);
++		if (!err)
++			err = tg1_sync_sta_rates(wifi, rates);
+ 		if (!err)
+ 			err = tg1_configure_vap(wifi, wifi->ap_id, TG1_CFG_STA_STATE, state, sizeof(state));
+ 		if (!err && (wifi->native_tx.active || wifi->woe_selected))

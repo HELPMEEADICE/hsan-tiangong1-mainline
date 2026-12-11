@@ -1,0 +1,46 @@
+--- a/drivers/net/wireless/hisilicon/hsan-wifi/boot.c
++++ b/drivers/net/wireless/hisilicon/hsan-wifi/boot.c
+@@ -245,6 +245,11 @@
+ module_param_named(band0_no_rx_ba, tg1_band0_no_rx_ba, bool, 0600);
+ MODULE_PARM_DESC(band0_no_rx_ba, "Decline new WOE RX Block Ack sessions on Band 0");
+ 
++/* Select the pairwise TX PN owner before the first association. */
++static bool tg1_band0_woe_tx;
++module_param_named(band0_woe_tx, tg1_band0_woe_tx, bool, 0444);
++MODULE_PARM_DESC(band0_woe_tx, "Use WOE for Band 0 pairwise data TX (boot only)");
++
+ struct tg1_rx_pool {
+ 	__le64 *entries;
+ 	dma_addr_t entries_dma;
+@@ -5309,6 +5314,7 @@
+ 	u16 user, fc = IEEE80211_FTYPE_DATA | IEEE80211_FCTL_FROMDS;
+ 	u8 *frame, *ctl, *body;
+ 	bool encrypt, key_installed;
++	bool band0 = tg1_is_2g(wifi);
+ 	const u8 *echo = NULL;
+ 	unsigned int echo_ip_len = 0;
+ 	unsigned int echo_len = 0;
+@@ -5343,9 +5349,10 @@
+ 		return -ENOKEY;
+ 	if (wifi->woe_selected && encrypt && sta && wifi->woe_fault)
+ 		return -ESHUTDOWN;
+-	/* Band 0 uses HCC for TX so each station has one CCMP PN owner. */
+-	if (wifi->woe_selected && !tg1_is_2g(wifi) && encrypt && sta) {
+-		/* CPU-generated ARP replies also share the station's WOE PN owner. */
++	/* WOE owns pairwise PN for the association, including unicast ARP. */
++	if (wifi->woe_selected && (!band0 || tg1_band0_woe_tx) && encrypt && sta) {
++		u8 tid = !band0 && ether->h_proto == htons(ETH_P_ARP) ? 7 : 0;
++
+ 		if (ether->h_proto != htons(ETH_P_IP) && ether->h_proto != htons(ETH_P_IPV6) &&
+ 		    ether->h_proto != htons(ETH_P_ARP))
+ 			return -EOPNOTSUPP;
+@@ -5355,8 +5362,7 @@
+ 		*woe_generation = sta->woe_ptk_generation;
+ 		if (tg1_prepare_sta_caps(wifi, sta, ether->h_proto))
+ 			tg1_tx_maybe_addba(wifi, sta);
+-		err = hsan_woe_xmit(wifi->dev, skb, user, *woe_generation,
+-				   ether->h_proto == htons(ETH_P_ARP) ? 7 : 0);
++		err = hsan_woe_xmit(wifi->dev, skb, user, *woe_generation, tid);
+ 		if (err && err != -EAGAIN)
+ 			dev_info_ratelimited(wifi->dev, "WOE TX peer %u EtherType %#x submission failed: %d\n",
+ 					     user, ntohs(ether->h_proto), err);

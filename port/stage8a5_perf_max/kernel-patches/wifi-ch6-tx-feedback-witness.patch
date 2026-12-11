@@ -1,0 +1,169 @@
+--- a/drivers/net/wireless/hisilicon/hsan-wifi/boot.c
++++ b/drivers/net/wireless/hisilicon/hsan-wifi/boot.c
+@@ -4228,7 +4228,8 @@
+ 	const struct cfg80211_chan_def *chandef = &wifi->ap_chandef;
+ 
+ 	return tg1_band0_sta_caps && tg1_band0_woe_tx && tg1_is_2g(wifi) &&
+-	       wifi->ap_vap && wifi->woe_selected && wifi->protected_ap && !wifi->woe_fault &&
++	       wifi->ap_vap && wifi->ap_id == TG1_AP_VAP_2G && wifi->woe_selected &&
++	       wifi->protected_ap && !wifi->woe_fault &&
+ 	       chandef->chan && chandef->chan->band == NL80211_BAND_2GHZ &&
+ 	       chandef->chan->hw_value == 6 && chandef->width == NL80211_CHAN_WIDTH_20;
+ }
+@@ -4571,8 +4572,9 @@
+ 		dev_warn(wifi->dev, "Band 0 WID 2007 submission failed for peer %u PTK %u: %d\n",
+ 			 sta->id, generation, err);
+ 	else
+-		dev_info(wifi->dev, "Band 0 WID 2007 submitted for peer %u PTK %u after protected WOE IP\n",
+-			 sta->id, generation);
++		dev_info(wifi->dev,
++			 "Band 0 WID 2007 submitted for peer %u PTK %u after protected WOE IP VAP=%u payload=%*phN\n",
++			 sta->id, generation, wifi->ap_id, (int)sizeof(caps), caps);
+ }
+ 
+ static bool tg1_prepare_sta_caps(struct tg1_wifi *wifi, struct tg1_station *sta, __be16 protocol)
+@@ -6353,9 +6355,17 @@
+ }
+ static DEVICE_ATTR_RO(tx_flow);
+ 
++static ssize_t woe_band0_tx_show(struct device *dev,
++				struct device_attribute *attr, char *buf)
++{
++	return hsan_woe_band0_tx_snapshot(dev, buf);
++}
++static DEVICE_ATTR_ADMIN_RO(woe_band0_tx);
++
+ static struct attribute *tg1_attrs[] = {
+ 	&dev_attr_bringup.attr,
+ 	&dev_attr_tx_flow.attr,
++	&dev_attr_woe_band0_tx.attr,
+ 	NULL,
+ };
+ ATTRIBUTE_GROUPS(tg1);
+--- a/drivers/net/wireless/hisilicon/hsan-wifi/woe-owner.c
++++ b/drivers/net/wireless/hisilicon/hsan-wifi/woe-owner.c
+@@ -116,6 +116,9 @@
+ 	void (*tx_ba_request)(void *context, u16 peer, u32 ptk_generation, u8 tid);
+ 	void *context;
+ 	void __iomem *schedule_request;
++	u64 feedback_pending;
++	u64 feedback_idle;
++	u32 feedback_last;
+ 	u32 retired_generation;
+ 	bool bound;
+ 	bool used;
+@@ -1400,6 +1403,13 @@
+ 	}
+ 	/* Firmware also reports VAP 0 for an idle scheduler. */
+ 	writel(0, slot);
++	if (!band) {
++		owner->band0.feedback_last = request;
++		if (pending)
++			owner->band0.feedback_pending++;
++		else
++			owner->band0.feedback_idle++;
++	}
+ 	if (!pending) {
+ 		owner->schedule_idle_acks++;
+ 		if (owner->schedule_idle_acks <= 4)
+@@ -1434,6 +1444,56 @@
+ 	/* The mailbox RX thread must remain available for WCPU completion replies. */
+ 	if (smp_load_acquire(&woe.scheduler_online) && READ_ONCE(woe.wlan) == wlan)
+ 		schedule_work(&woe.feedback_work);
++}
++
++ssize_t hsan_woe_band0_tx_snapshot(struct device *wlan, char *buf)
++{
++	struct hsan_woe_band0 *band0 = &woe.band0;
++	struct hsan_woe_station *sta = &band0->station;
++	struct hsan_woe_retire_sample sample;
++	ssize_t len = -ENODATA;
++	unsigned int attempt;
++	u32 report, report_peer, report_tid;
++	bool peer_match;
++	int ret = -EAGAIN;
++
++	mutex_lock(&woe_lock);
++	if (woe.wlan != wlan || !band0->bound || !sta->valid ||
++	    !sta->tx_enabled || !sta->ptk_generation || woe.quarantined)
++		goto unlock;
++
++	len = sysfs_emit(buf,
++			 "Band 0 WOE scheduler vap=%u peer=%u link=%u ptk=%u feedback_pending=%llu feedback_idle=%llu feedback_last=%#x\n",
++			 HSAN_WOE_BAND0_AP_VAP, sta->main_peer, sta->link_peer,
++			 sta->ptk_generation, band0->feedback_pending, band0->feedback_idle,
++			 band0->feedback_last);
++
++	/* A live producer may move during a read. This snapshot never consumes a report. */
++	for (attempt = 0; attempt < 3 && ret == -EAGAIN; attempt++)
++		ret = hsan_woe_ring_sample_peer(&woe.rings, sta->main_peer, HSAN_WOE_BAND0_USER,
++					       HSAN_WOE_BA_PREVIOUS_SLOT, 0, &sample);
++	if (ret) {
++		len += sysfs_emit_at(buf, len, "Band 0 WOE TX BA sample_error=%d\n", ret);
++		goto unlock;
++	}
++
++	report = le32_to_cpu(sample.ba_row[3]);
++	report_peer = FIELD_GET(GENMASK(11, 0), report);
++	report_tid = FIELD_GET(GENMASK(15, 12), report);
++	peer_match = (report & BIT(31)) && !report_tid &&
++		     (report_peer == sta->main_peer || report_peer == sta->link_peer);
++	len += sysfs_emit_at(buf, len,
++			     "Band 0 WOE TX BA producer=%#x consumer=%#x depth=%u mqoe=%08x/%08x/%08x/%08x\n",
++			     sample.ba_producer, sample.ba_consumer, sample.ba_depth,
++			     sample.mqoe_ba[0], sample.mqoe_ba[1], sample.mqoe_ba[2],
++			     sample.mqoe_ba[3]);
++	len += sysfs_emit_at(buf, len,
++			     "Band 0 WOE TX BA slot=%u raw=%16phN valid=%u peer=%u tid=%u peer_match=%u\n",
++			     sample.ba_slot, sample.ba_row, !!(report & BIT(31)),
++			     report_peer, report_tid, peer_match);
++unlock:
++	mutex_unlock(&woe_lock);
++	return len;
+ }
+ 
+ int hsan_woe_rx_ba(struct device *wlan, u16 main_peer, u8 tid, u16 ssn, u16 window)
+--- a/drivers/net/wireless/hisilicon/hsan-wifi/hsan-woe-ring.c
++++ b/drivers/net/wireless/hisilicon/hsan-wifi/hsan-woe-ring.c
+@@ -430,7 +430,7 @@
+ 	int err;
+ 
+ 	lockdep_assert_held(rings->pool->owner_lock);
+-	if (!rings->published || band > 1 || ba_slot > HSAN_WOE_BA_NEXT_SLOT)
++	if (!rings->published || band > 1 || ba_slot > HSAN_WOE_BA_PREVIOUS_SLOT)
+ 		return -EINVAL;
+ 	err = rings->watchdog_ready(rings->watchdog_context);
+ 	if (err)
+@@ -459,6 +459,8 @@
+ 		return -EIO;
+ 	if (ba_slot == HSAN_WOE_BA_NEXT_SLOT)
+ 		ba_slot = sample->ba_producer & GENMASK(7, 0);
++	else if (ba_slot == HSAN_WOE_BA_PREVIOUS_SLOT)
++		ba_slot = (sample->ba_producer - 1) & GENMASK(7, 0);
+ 	sample->ba_slot = ba_slot;
+ 	for (i = 0; i < ARRAY_SIZE(sample->ba_row); i++)
+ 		sample->ba_row[i] = cpu_to_le32(readl(ba->base + ba_slot * ba->stride + 4 * i));
+--- a/drivers/net/wireless/hisilicon/hsan-wifi/hsan-woe-ring.h
++++ b/drivers/net/wireless/hisilicon/hsan-wifi/hsan-woe-ring.h
+@@ -25,8 +25,9 @@
+ 	u32 first_word[2][2];
+ };
+ 
+-/* 256 selects the next producer slot in the selected BA ring. */
+-#define HSAN_WOE_BA_NEXT_SLOT	256
++/* Producer-relative slots allow a read without changing either cursor. */
++#define HSAN_WOE_BA_NEXT_SLOT		256
++#define HSAN_WOE_BA_PREVIOUS_SLOT	257
+ 
+ struct hsan_woe_retire_tid {
+ 	u32 release[4];
+--- a/include/linux/hsan-woe.h
++++ b/include/linux/hsan-woe.h
+@@ -136,6 +136,7 @@
+ int hsan_woe_observe_retirement(struct device *wlan);
+ int hsan_woe_pending_band1_tx(struct device *wlan, u16 *peer, u8 *tid);
+ void hsan_woe_sched_feedback_irq(struct device *wlan);
++ssize_t hsan_woe_band0_tx_snapshot(struct device *wlan, char *buf);
+ int hsan_woe_ap_attach(struct device *wlan, struct net_device *netdev, hsan_woe_receive_t receive,
+ 		       int (*notify)(void *context, u16 main_peer, u8 tid),
+ 		       void (*tx_ba_request)(void *context, u16 main_peer, u32 ptk_generation, u8 tid),

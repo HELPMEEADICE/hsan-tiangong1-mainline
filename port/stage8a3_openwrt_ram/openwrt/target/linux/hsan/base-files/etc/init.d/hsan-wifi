@@ -1,0 +1,60 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+
+START=18
+
+start() (
+	local bringup=/sys/bus/platform/devices/20000000.wifi/bringup
+	local lock=/tmp/.hsan-wifi-bringup-lock
+	local phase=/tmp/hsan-wifi-phase
+	local deadline gates status step command
+
+	[ -e /sys/class/net/wlan0/phy80211 ] && [ -e /sys/class/net/wlan1/phy80211 ] && return 0
+	[ -f /overlay/.hsan-stage8a ] && [ -w "$bringup" ] || return 1
+	mkdir "$lock" || return 1
+	trap 'rmdir "$lock"' EXIT
+
+	set -- /sys/kernel/debug/*-0051-tx-gates
+	if [ "$#" -ne 1 ] || ! gates=$(cat "$1") ||
+	   ! printf '%s\n' "$gates" | grep -qx 'sds_tx_reset=1' ||
+	   ! printf '%s\n' "$gates" | grep -qx 'a2_status=0x40'; then
+		logger -t hsan-wifi 'Cold PON TX gate readback failed'
+		return 1
+	fi
+
+	status=0
+	[ ! -f "$phase" ] || read -r status < "$phase"
+	step=0
+	for command in start calibrate woe-host-ready woe-verify woe-empty; do
+		step=$((step + 1))
+		[ "$status" -lt "$step" ] || continue
+		if ! printf '%s\n' "$command" > "$bringup"; then
+			logger -t hsan-wifi "WCPU bring-up failed at $command"
+			return 1
+		fi
+		if [ "$command" = 'woe-host-ready' ]; then
+			sleep 1
+		fi
+		printf '%s\n' "$step" > "$phase" || return 1
+	done
+
+	# PIE refuses to open GEMAC2 until the guarded WOE owner publishes FAM.
+	ip link set eth1 up || return 1
+	deadline=15
+	while ! grep -qx 1 /sys/class/net/eth1/carrier 2>/dev/null ||
+	      ! grep -qx 1000 /sys/class/net/eth1/speed 2>/dev/null ||
+	      ! grep -qx full /sys/class/net/eth1/duplex 2>/dev/null; do
+		[ "$deadline" -gt 0 ] || {
+			logger -t hsan-wifi 'GEMAC2 did not reach 1000/Full'
+			return 1
+		}
+		deadline=$((deadline - 1))
+		sleep 1
+	done
+	printf '%s\n' woe-register > "$bringup" || return 1
+	[ -e /sys/class/net/wlan0/phy80211 ] && [ -e /sys/class/net/wlan1/phy80211 ] || return 1
+	logger -t hsan-wifi 'WCPU calibrated and both WLAN interfaces registered'
+	if pidof netifd >/dev/null; then
+		/sbin/wifi reload
+	fi
+)

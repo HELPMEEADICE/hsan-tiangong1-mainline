@@ -1,0 +1,147 @@
+--- a/drivers/net/wireless/hisilicon/hsan-wifi/boot.c
++++ b/drivers/net/wireless/hisilicon/hsan-wifi/boot.c
+@@ -13,6 +13,7 @@
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
++#include <linux/ip.h>
+ #include <linux/ktime.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+@@ -20,6 +21,7 @@
+ #include <linux/of_net.h>
+ #include <linux/platform_device.h>
+ #include <linux/sizes.h>
++#include <linux/tcp.h>
+ #include <linux/unaligned.h>
+ #include <linux/workqueue.h>
+ #include <net/cfg80211.h>
+@@ -230,6 +232,14 @@
+ #define TG1_RX_CIPHER_MASK	GENMASK(7, 4)
+ #define TG1_RX_CIPHER_CCMP	2
+ 
++static bool tg1_band0_trace;
++module_param_named(band0_trace, tg1_band0_trace, bool, 0600);
++MODULE_PARM_DESC(band0_trace, "Trace Band 0 IPv4 headers at Wi-Fi RX and HCC TX");
++
++static bool tg1_band0_no_rx_ba;
++module_param_named(band0_no_rx_ba, tg1_band0_no_rx_ba, bool, 0600);
++MODULE_PARM_DESC(band0_no_rx_ba, "Decline new WOE RX Block Ack sessions on Band 0");
++
+ struct tg1_rx_pool {
+ 	__le64 *entries;
+ 	dma_addr_t entries_dma;
+@@ -3264,6 +3274,59 @@
+ 	return NULL;
+ }
+ 
++static void tg1_trace_band0_ip(struct tg1_wifi *wifi, const struct sk_buff *skb,
++			      const char *direction, u16 peer, int result, int status)
++{
++	u8 ip[60] __aligned(4);
++	u8 transport[sizeof(struct tcphdr)];
++	unsigned int ihl, len;
++	unsigned int transport_header;
++	__sum16 ip_residue, residue;
++	__wsum l4_sum;
++
++	if (!READ_ONCE(tg1_band0_trace) || !tg1_is_2g(wifi) ||
++	    skb_copy_bits(skb, ETH_HLEN, ip, sizeof(struct iphdr)) ||
++	    ip[0] >> 4 != 4 || (get_unaligned_be16(ip + 6) & GENMASK(13, 0)))
++		return;
++	ihl = (ip[0] & 0xf) * 4;
++	len = get_unaligned_be16(ip + 2);
++	if (ihl < sizeof(struct iphdr) || len < ihl || ETH_HLEN + len > skb->len ||
++	    skb_copy_bits(skb, ETH_HLEN, ip, ihl))
++		return;
++
++	if (ip[9] == IPPROTO_TCP)
++		transport_header = sizeof(struct tcphdr);
++	else if (ip[9] == IPPROTO_ICMP)
++		transport_header = 8;
++	else
++		return;
++	if (len - ihl < transport_header ||
++	    skb_copy_bits(skb, ETH_HLEN + ihl, transport, transport_header))
++		return;
++
++	ip_residue = ip_compute_csum(ip, ihl);
++	l4_sum = skb_checksum(skb, ETH_HLEN + ihl, len - ihl, 0);
++	if (ip[9] == IPPROTO_TCP) {
++		residue = csum_tcpudp_magic(get_unaligned((const __be32 *)(ip + 12)),
++					   get_unaligned((const __be32 *)(ip + 16)),
++					   len - ihl, IPPROTO_TCP, l4_sum);
++		dev_info_ratelimited(wifi->dev,
++			"Band 0 %s peer %u TCP %pI4:%u > %pI4:%u flags=%02x seq=%08x ack=%08x len=%u sum_mode=%u ip_residue=%04x l4_residue=%04x result=%d status=%d\n",
++			direction, peer, ip + 12, get_unaligned_be16(transport), ip + 16,
++			get_unaligned_be16(transport + 2), transport[13],
++			get_unaligned_be32(transport + 4), get_unaligned_be32(transport + 8),
++			len, skb->ip_summed, (__force u16)ip_residue, (__force u16)residue,
++			result, status);
++	} else {
++		residue = csum_fold(l4_sum);
++		dev_info_ratelimited(wifi->dev,
++			"Band 0 %s peer %u ICMP %pI4 > %pI4 type=%u code=%u len=%u sum_mode=%u ip_residue=%04x l4_residue=%04x result=%d status=%d\n",
++			direction, peer, ip + 12, ip + 16, transport[0], transport[1], len,
++			skb->ip_summed, (__force u16)ip_residue, (__force u16)residue,
++			result, status);
++	}
++}
++
+ static void tg1_receive_woe(void *context, struct sk_buff *skb, u16 main_peer,
+ 			    enum hsan_woe_rx_protection protection, u32 ptk_generation)
+ {
+@@ -3294,6 +3357,9 @@
+ 			WRITE_ONCE(sta->protected_ip_rx, true);
+ 	}
+ 	spin_unlock_bh(&wifi->rx_sta_lock);
++	if (ether->h_proto == htons(ETH_P_IP))
++		tg1_trace_band0_ip(wifi, skb, "WOE RX", main_peer,
++				  accept ? 0 : -EACCES, protection);
+ 	if (!accept)
+ 		goto drop;
+ 	if (ether->h_proto == htons(ETH_P_PAE))
+@@ -4395,7 +4461,8 @@
+ 		u16 ssn = IEEE80211_SEQ_TO_SN(get_unaligned_le16(body + 7));
+ 
+ 		status = WLAN_STATUS_REQUEST_DECLINED;
+-		if (param & IEEE80211_ADDBA_PARAM_POLICY_MASK) {
++		if ((param & IEEE80211_ADDBA_PARAM_POLICY_MASK) &&
++		    !(wifi->woe_selected && tg1_is_2g(wifi) && READ_ONCE(tg1_band0_no_rx_ba))) {
+ 			if (wifi->woe_selected) {
+ 				if (!hsan_woe_rx_ba(wifi->dev, sta->id, tid, ssn, window))
+ 					status = WLAN_STATUS_SUCCESS;
+@@ -5275,6 +5342,8 @@
+ 		}
+ 		if (err != -ETIMEDOUT)
+ 			WRITE_ONCE(wifi->data_wait_id, U8_MAX);
++		if (ether->h_proto == htons(ETH_P_IP))
++			tg1_trace_band0_ip(wifi, skb, "HCC TX", user, err, mac_status);
+ 		if (trace_eapol)
+ 			dev_info(wifi->dev, "WOE EAPOL TX peer %u slot %u returned %d MAC status %d after %lld us\n",
+ 				 user, wifi->data_token, err, mac_status,
+--- a/drivers/net/ethernet/hisilicon/hsan-pie.c
++++ b/drivers/net/ethernet/hisilicon/hsan-pie.c
+@@ -241,6 +241,10 @@
+ module_param_named(woe_rx_stock_post, hsan_woe_rx_stock_post, bool, 0400);
+ MODULE_PARM_DESC(woe_rx_stock_post, "Post address-only RX descriptors as the stock v300 driver does");
+ 
++static bool hsan_woe_rx_trace;
++module_param_named(woe_rx_trace, hsan_woe_rx_trace, bool, 0600);
++MODULE_PARM_DESC(woe_rx_trace, "Trace PIE WOE RX metadata beyond initial samples");
++
+ static DEFINE_MUTEX(hsan_woe_pie_lock);
+ static struct platform_device *hsan_woe_pie;
+ 
+@@ -543,6 +547,11 @@
+ 			 word2, le32_to_cpu(desc->words[3]), word4, le32_to_cpu(desc->words[5]),
+ 			 le32_to_cpu(desc->words[6]), word7, sample, payload);
+ 	}
++	if (READ_ONCE(hsan_woe_rx_trace))
++		dev_info_ratelimited(&priv->ports[0]->ndev->dev,
++			"PIE WOE RX reason=%u w2=%08x len=%u inline=%u user=%u vport=%u chip=%u skb=%u bad=%u dest_device=%u\n",
++			meta.reason, word2, dma_len, meta.inline_prefix, meta.woe_user,
++			meta.vport, meta.chip, !!skb, bad_desc, route_to_device);
+ 	if (!bad_desc)
+ 		hsan_woe_log_split_tcp(priv, desc, slot, dma_len, word2, meta.reason);
+ 	if (skb) {

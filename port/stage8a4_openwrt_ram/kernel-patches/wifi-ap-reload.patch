@@ -1,0 +1,407 @@
+--- a/drivers/net/wireless/hisilicon/hsan-wifi/boot.c
++++ b/drivers/net/wireless/hisilicon/hsan-wifi/boot.c
+@@ -150,6 +150,9 @@
+ #define TG1_STA_VAP		1
+ #define TG1_AP_VAP		2
+ #define TG1_AP_VAP_2G		3
++#define TG1_WCPU_CHIP		0x61628
++#define TG1_WCPU_VAP_REFS	0x9f0
++#define TG1_VAP_STATE_TIMEOUT_US 200000
+ #define TG1_RX_METADATA		48
+ #define TG1_TX_METADATA		48
+ #define TG1_TX_QUEUE_LIMIT	256
+@@ -385,7 +388,7 @@
+ };
+ 
+ struct tg1_wifi {
+-	/* The first radio owns HCC, DMA mappings and the chip state lock. */
++	/* The first radio owns HCC, DMA mappings and the chip locks. */
+ 	struct tg1_wifi *chip;
+ 	struct tg1_wifi *radio_2g;
+ 	struct tg1_wifi *scan_owner;
+@@ -418,6 +421,8 @@
+ 	u32 pending;
+ 	bool mailbox_busy;
+ 	bool running;
++	/* Lock order: wiphy mutex, ap_lock, state_lock. */
++	struct mutex ap_lock;
+ 	struct mutex state_lock;
+ 	struct mutex mailbox_lock;
+ 	spinlock_t hcc_tx_lock;
+@@ -1192,7 +1197,7 @@
+ 
+ static u32 tg1_firmware_ap_vap_address(struct tg1_wifi *wifi)
+ {
+-	const u32 chip = 0x61628;
++	const u32 chip = TG1_WCPU_CHIP;
+ 	u32 address = readl(wifi->tcm + chip + 4 * (TG1_AP_VAP + 506));
+ 
+ 	return address ? address + readw(wifi->tcm + chip + 2610) : 0;
+@@ -2249,6 +2254,43 @@
+ 	return 0;
+ }
+ 
++static void tg1_ap_lock(struct tg1_wifi *wifi)
++{
++	mutex_lock(&wifi->chip->ap_lock);
++	mutex_lock(&wifi->chip->state_lock);
++}
++
++static void tg1_ap_unlock(struct tg1_wifi *wifi)
++{
++	mutex_unlock(&wifi->chip->state_lock);
++	mutex_unlock(&wifi->chip->ap_lock);
++}
++
++static u8 tg1_ap_vap_refs(struct tg1_wifi *wifi, u8 vap)
++{
++	u32 offset = TG1_WCPU_CHIP + TG1_WCPU_VAP_REFS + vap;
++	u32 word = readl(wifi->chip->tcm + ALIGN_DOWN(offset, sizeof(word)));
++
++	return word >> ((offset & (sizeof(word) - 1)) * BITS_PER_BYTE);
++}
++
++static int tg1_wait_ap_vap_retired(struct tg1_wifi *wifi, u8 vap)
++{
++	u8 refs;
++	int err;
++
++	lockdep_assert_held(&wifi->chip->ap_lock);
++	lockdep_assert_held(&wifi->chip->state_lock);
++	/* WID 100 takes the reference, WID 102 drops it after teardown. */
++	err = read_poll_timeout(tg1_ap_vap_refs, refs, !refs, 100,
++				TG1_VAP_STATE_TIMEOUT_US, false, wifi, vap);
++	if (err)
++		dev_err(wifi->dev, "WCPU VAP %u still has %u references\n", vap, refs);
++	return err;
++}
++
++static int tg1_stop_firmware_vap(struct tg1_wifi *wifi, u8 vap, u8 mode);
++
+ static int tg1_create_vap(struct tg1_wifi *wifi, u8 vap, u8 mode, u8 band)
+ {
+ 	/* The firmware uses band and HAL device indices in separate fields. */
+@@ -2258,13 +2300,20 @@
+ 	int err;
+ 
+ 	put_unaligned_le16(vap - 1, create + 2);
++	if (mode == 2) {
++		err = tg1_wait_ap_vap_retired(wifi, vap);
++		if (err)
++			return err;
++	}
+ 	err = tg1_configure_vap(wifi, vap, TG1_CFG_ADD_VAP, create, sizeof(create));
+-	if (err)
+-		return err;
+-	ether_addr_copy(address, wifi->address);
+-	err = tg1_configure_vap(wifi, vap, TG1_CFG_STA_ADDRESS, address, sizeof(address));
+-	if (err)
+-		tg1_configure_vap(wifi, vap, TG1_CFG_DEL_VAP, create, sizeof(create));
++	if (!err) {
++		ether_addr_copy(address, wifi->address);
++		err = tg1_configure_vap(wifi, vap, TG1_CFG_STA_ADDRESS, address, sizeof(address));
++		if (err && mode != 2)
++			tg1_configure_vap(wifi, vap, TG1_CFG_DEL_VAP, create, sizeof(create));
++	}
++	if (err && mode == 2)
++		tg1_stop_firmware_vap(wifi, vap, mode);
+ 	return err;
+ }
+ 
+@@ -2286,8 +2335,6 @@
+ 		return err;
+ 	return tg1_configure_vap(wifi, vap, TG1_CFG_START_VAP, start, sizeof(start));
+ }
+-
+-static void tg1_stop_firmware_vap(struct tg1_wifi *wifi, u8 vap, u8 mode);
+ 
+ static int tg1_scan_fw(struct tg1_wifi *wifi, const struct cfg80211_scan_request *request,
+ 		       enum nl80211_band band, bool passive)
+@@ -2421,14 +2468,22 @@
+ 	wifi->scan_request = NULL;
+ }
+ 
+-static void tg1_stop_firmware_vap(struct tg1_wifi *wifi, u8 vap, u8 mode)
++static int tg1_stop_firmware_vap(struct tg1_wifi *wifi, u8 vap, u8 mode)
+ {
+ 	const u8 down[12] = {};
+ 	u8 del[52] = { [0] = mode, [1] = TG1_CFG_VAP, [8] = vap, [24] = 1 };
++	int down_err, del_err, retire_err = 0;
+ 
+ 	put_unaligned_le16(vap - 1, del + 2);
+-	tg1_configure_vap(wifi, vap, TG1_CFG_DOWN_VAP, down, sizeof(down));
+-	tg1_configure_vap(wifi, vap, TG1_CFG_DEL_VAP, del, sizeof(del));
++	down_err = tg1_configure_vap(wifi, vap, TG1_CFG_DOWN_VAP, down, sizeof(down));
++	del_err = tg1_configure_vap(wifi, vap, TG1_CFG_DEL_VAP, del, sizeof(del));
++	if (mode == 2) {
++		retire_err = tg1_wait_ap_vap_retired(wifi, vap);
++		if (down_err || del_err || retire_err)
++			dev_err(wifi->dev, "WCPU VAP %u teardown: down=%d delete=%d retire=%d\n",
++				vap, down_err, del_err, retire_err);
++	}
++	return down_err ?: del_err ?: retire_err;
+ }
+ 
+ static int tg1_start_data_rx(struct tg1_wifi *wifi, unsigned int band);
+@@ -2464,6 +2519,8 @@
+ 	unsigned int i, words;
+ 	int err;
+ 
++	lockdep_assert_held(&wifi->chip->ap_lock);
++	lockdep_assert_held(&wifi->chip->state_lock);
+ 	err = request_firmware(&firmware, "hi_wifi/wifi.cal", wifi->dev);
+ 	if (err)
+ 		return err;
+@@ -2514,6 +2571,7 @@
+ 		goto free;
+ 	}
+ 	for (i = 0; i < ARRAY_SIZE(records); i++) {
++		wifi->factory_status = 0;
+ 		reinit_completion(&wifi->factory_done);
+ 		WRITE_ONCE(wifi->factory_id, records[i].operation);
+ 		err = tg1_send_config(wifi, wifi->ap_id, TG1_HCC_ALG_REQ, TG1_CFG_EQUIPMENT,
+@@ -2523,11 +2581,12 @@
+ 		if (!err && wifi->factory_status)
+ 			err = -EIO;
+ 		if (err) {
+-			dev_err(wifi->dev, "Factory WLAN trim %u failed (%d, firmware %#x)\n",
+-				records[i].operation, err, wifi->factory_status);
++			dev_err(wifi->dev, "WCPU VAP %u factory WLAN trim %u failed (%d, firmware %#x)\n",
++				wifi->ap_id, records[i].operation, err, wifi->factory_status);
+ 			break;
+ 		}
+-		dev_info(wifi->dev, "WCPU accepted factory WLAN trim %u\n", records[i].operation);
++		dev_info(wifi->dev, "WCPU accepted factory WLAN trim %u on VAP %u\n",
++			 records[i].operation, wifi->ap_id);
+ 	}
+ 	WRITE_ONCE(wifi->factory_id, 0);
+ free:
+@@ -2730,15 +2789,16 @@
+ 	return err;
+ }
+ 
+-static void tg1_cac_abort_locked(struct tg1_wifi *wifi)
++static int tg1_cac_abort_locked(struct tg1_wifi *wifi)
+ {
+ 	struct cfg80211_chan_def *chandef = &wifi->dfs_chandef;
+ 	const u8 cac = 0;
+-
+-	lockdep_assert_held(&wifi->chip->state_lock);
++	int err;
++
++	lockdep_assert_held(&wifi->chip->ap_lock);
+ 	lockdep_assert_wiphy(wifi->wiphy);
+ 	if (!wifi->dfs_vap || wifi->ap_vap)
+-		return;
++		return 0;
+ 
+ 	wiphy_hrtimer_work_cancel(wifi->wiphy, &wifi->cac_work);
+ 	wifi->cac_started = false;
+@@ -2748,7 +2808,7 @@
+ 		tg1_configure_vap(wifi, TG1_AP_VAP, TG1_CFG_DFS_CAC, &cac, sizeof(cac));
+ 		tg1_dfs_calibration_mode(wifi, 0);
+ 	}
+-	tg1_stop_firmware_vap(wifi, TG1_AP_VAP, 2);
++	err = tg1_stop_firmware_vap(wifi, TG1_AP_VAP, 2);
+ 	tg1_radar_disarm(wifi);
+ 	if (wifi->wdev.links[0].cac_started) {
+ 		dev_info(wifi->dev, "DFS CAC listen aborted: primary %u MHz center %u MHz\n",
+@@ -2756,6 +2816,7 @@
+ 		cfg80211_cac_event(wifi->wdev.netdev, chandef, NL80211_RADAR_CAC_ABORTED,
+ 				   GFP_KERNEL, 0);
+ 	}
++	return err;
+ }
+ 
+ static void tg1_cac_work(struct wiphy *wiphy, struct wiphy_work *work)
+@@ -2766,7 +2827,7 @@
+ 	unsigned long cfg_deadline, ticks;
+ 	ktime_t now, remains;
+ 
+-	mutex_lock(&wifi->chip->state_lock);
++	tg1_ap_lock(wifi);
+ 	if (!wifi->cac_started || tg1_radar_pending(wifi))
+ 		goto unlock;
+ 	if (!READ_ONCE(wifi->dfs_cn) || !wdev->links[0].cac_started ||
+@@ -2801,7 +2862,7 @@
+ abort:
+ 	tg1_cac_abort_locked(wifi);
+ unlock:
+-	mutex_unlock(&wifi->chip->state_lock);
++	tg1_ap_unlock(wifi);
+ }
+ 
+ static int tg1_start_radar_detection(struct wiphy *wiphy, struct net_device *netdev,
+@@ -2816,7 +2877,7 @@
+ 		return -EOPNOTSUPP;
+ 	if (tg1_radar_nop_active(wifi))
+ 		return -EBUSY;
+-	mutex_lock(&wifi->chip->state_lock);
++	tg1_ap_lock(wifi);
+ 	if (!READ_ONCE(wifi->dfs_cn)) {
+ 		err = -EACCES;
+ 		goto unlock;
+@@ -2862,7 +2923,7 @@
+ 		 chandef->chan->center_freq, chandef->center_freq1, wifi->cac_time_ms,
+ 		 ktime_to_ns(wifi->cac_listen_start));
+ unlock:
+-	mutex_unlock(&wifi->chip->state_lock);
++	tg1_ap_unlock(wifi);
+ 	return err;
+ }
+ 
+@@ -2873,9 +2934,9 @@
+ 
+ 	if (link_id)
+ 		return;
+-	mutex_lock(&wifi->chip->state_lock);
++	tg1_ap_lock(wifi);
+ 	tg1_cac_abort_locked(wifi);
+-	mutex_unlock(&wifi->chip->state_lock);
++	tg1_ap_unlock(wifi);
+ }
+ 
+ static int tg1_start_ap(struct wiphy *wiphy, struct net_device *netdev,
+@@ -2935,7 +2996,7 @@
+ 		rate[1] = rate_codes[index];
+ 	}
+ 	memcpy(ssid + 3, settings->ssid, settings->ssid_len);
+-	mutex_lock(&wifi->chip->state_lock);
++	tg1_ap_lock(wifi);
+ 	if (wifi->woe_fault) {
+ 		err = -EIO;
+ 		goto unlock;
+@@ -2951,8 +3012,11 @@
+ 		err = -EAGAIN;
+ 		goto unlock;
+ 	}
+-	if (!dfs && wifi->dfs_vap)
+-		tg1_cac_abort_locked(wifi);
++	if (!dfs && wifi->dfs_vap) {
++		err = tg1_cac_abort_locked(wifi);
++		if (err)
++			goto unlock;
++	}
+ 	if (wifi->woe_selected) {
+ 		err = hsan_woe_verify(wifi->dev);
+ 		if (err)
+@@ -3035,7 +3099,7 @@
+ 			 wifi->ap_id, band, chan->center_freq, settings->chandef.center_freq1, width, protocol);
+ 	}
+ unlock:
+-	mutex_unlock(&wifi->chip->state_lock);
++	tg1_ap_unlock(wifi);
+ 	return err;
+ }
+ 
+@@ -3102,11 +3166,15 @@
+ 			      bool radar)
+ {
+ 	unsigned int i, tid;
+-	int err = 0;
+-
++	int err = 0, vap_err;
++
++	lockdep_assert_held(&wifi->chip->ap_lock);
+ 	lockdep_assert_held(&wifi->chip->state_lock);
+ 	if (!wifi->ap_vap) {
+-		tg1_cac_abort_locked(wifi);
++		if (wifi->dfs_vap)
++			return tg1_cac_abort_locked(wifi);
++		if (tg1_ap_vap_refs(wifi, wifi->ap_id))
++			return tg1_stop_firmware_vap(wifi, wifi->ap_id, 2);
+ 		return 0;
+ 	}
+ 	if (wifi->woe_selected) {
+@@ -3127,11 +3195,8 @@
+ 
+ 			if (!sta->id)
+ 				continue;
+-			/* Forced DFS stop can precede hostapd's DEL_STATION callbacks. */
+-			if (wifi->dfs_vap || tg1_is_2g(wifi))
+-				err = tg1_delete_station(wifi, sta);
+-			else
+-				err = hsan_woe_sta_remove(wifi->dev, sta->id);
++			/* AP stop may precede hostapd's DEL_STATION callbacks. */
++			err = tg1_delete_station(wifi, sta);
+ 			if (err)
+ 				break;
+ 		}
+@@ -3139,7 +3204,7 @@
+ 	if (err)
+ 		wifi->woe_fault = true;
+ 	tg1_native_stop(wifi);
+-	tg1_stop_firmware_vap(wifi, wifi->ap_id, 2);
++	vap_err = tg1_stop_firmware_vap(wifi, wifi->ap_id, 2);
+ 	if (wifi->dfs_vap) {
+ 		wifi->dfs_vap = false;
+ 		tg1_radar_disarm(wifi);
+@@ -3157,7 +3222,12 @@
+ 	wifi->group_key_index = 0;
+ 	memset(wifi->stations, 0, sizeof(wifi->stations));
+ 	spin_unlock_bh(&wifi->rx_sta_lock);
+-	return err;
++
++	/* A worker may have dequeued an old frame before the queue was purged. */
++	mutex_unlock(&wifi->chip->state_lock);
++	cancel_work_sync(&wifi->data_tx_work);
++	mutex_lock(&wifi->chip->state_lock);
++	return err ?: vap_err;
+ }
+ 
+ static int tg1_stop_ap(struct wiphy *wiphy, struct net_device *netdev, unsigned int link_id)
+@@ -3165,9 +3235,9 @@
+ 	struct tg1_wifi *wifi = tg1_wiphy_to_wifi(wiphy);
+ 	int err;
+ 
+-	mutex_lock(&wifi->chip->state_lock);
++	tg1_ap_lock(wifi);
+ 	err = tg1_stop_ap_locked(wifi, netdev, false);
+-	mutex_unlock(&wifi->chip->state_lock);
++	tg1_ap_unlock(wifi);
+ 	return err;
+ }
+ 
+@@ -3177,14 +3247,14 @@
+ 	int err;
+ 
+ 	lockdep_assert_wiphy(wifi->wiphy);
+-	mutex_lock(&wifi->chip->state_lock);
++	tg1_ap_lock(wifi);
+ 	*chandef = wifi->dfs_chandef;
+ 	if (wifi->dfs_vap) {
+ 		err = tg1_stop_ap_locked(wifi, wifi->wdev.netdev, true);
+ 		if (err)
+ 			dev_err(wifi->dev, "DFS AP offload teardown failed: %d\n", err);
+ 	}
+-	mutex_unlock(&wifi->chip->state_lock);
++	tg1_ap_unlock(wifi);
+ 	return chandef->chan != NULL;
+ }
+ 
+@@ -3192,7 +3262,7 @@
+ {
+ 	struct tg1_wifi *wifi = tg1_wiphy_to_wifi(wiphy);
+ 
+-	mutex_lock(&wifi->chip->state_lock);
++	tg1_ap_lock(wifi);
+ 	if (wifi->dfs_vap && !READ_ONCE(wifi->dfs_cn)) {
+ 		bool active = wifi->ap_vap;
+ 		int err;
+@@ -3203,7 +3273,7 @@
+ 		if (active)
+ 			cfg80211_stop_iface(wiphy, &wifi->wdev, GFP_KERNEL);
+ 	}
+-	mutex_unlock(&wifi->chip->state_lock);
++	tg1_ap_unlock(wifi);
+ }
+ 
+ static void tg1_dfs_reg_notifier(struct wiphy *wiphy, struct regulatory_request *request)
+@@ -6068,6 +6138,7 @@
+ 	wifi->dev = dev;
+ 	wifi->chip = wifi;
+ 	wifi->ap_id = TG1_AP_VAP;
++	mutex_init(&wifi->ap_lock);
+ 	mutex_init(&wifi->state_lock);
+ 	tg1_init_radio(wifi);
+ 	if (of_get_mac_address(dev->of_node, wifi->address))

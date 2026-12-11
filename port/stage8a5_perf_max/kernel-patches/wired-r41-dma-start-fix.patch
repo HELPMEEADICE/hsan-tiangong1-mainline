@@ -1,0 +1,111 @@
+--- a/drivers/net/ethernet/hisilicon/hsan-pie.c
++++ b/drivers/net/ethernet/hisilicon/hsan-pie.c
+@@ -1699,6 +1699,26 @@
+ 	return reset_control_deassert(priv->pie_reset);
+ }
+ 
++static int hsan_pie_disable_rx(void __iomem *reg, u32 *control)
++{
++	u32 value;
++	int ret;
++
++	value = readl(reg);
++	if (value == U32_MAX || value == HSAN_MMIO_UNAVAILABLE) {
++		*control = value;
++		return -EIO;
++	}
++
++	/* The PIE reset default sets ACTIVE with the DMA rings unpublished. */
++	writel(value & ~PIE_RX_ACTIVE, reg);
++	ret = readl_poll_timeout(reg, value,
++				 !(value & PIE_RX_ACTIVE) && value != HSAN_MMIO_UNAVAILABLE,
++				 PIE_STOP_POLL_US, PIE_STOP_TIMEOUT_US);
++	*control = value;
++	return ret;
++}
++
+ static void hsan_free_rings(struct hsan_pie *priv)
+ {
+ 	size_t ring_size = PIE_RING_COUNT * sizeof(struct hsan_pie_desc);
+@@ -1748,7 +1768,7 @@
+ 	void __iomem *tx = priv->tx_regs;
+ 	void __iomem *rx = priv->rx_regs;
+ 	unsigned int i, first, last;
+-	u32 value, rx_head;
++	u32 value, rx_head, rx_base, tx_base;
+ 	int ret;
+ 
+ 	value = readl(tx + PIE_TX_WRITE) & U16_MAX;
+@@ -1759,15 +1779,27 @@
+ 		return -EBUSY;
+ 	}
+ 
+-	value = readl(pie + PIE_RX_CONTROL);
++	rx_base = readl(rx + PIE_RX_RING);
++	tx_base = readl(tx + PIE_TX_RING);
++	if (rx_base || tx_base) {
++		netdev_err(ndev, "PIE cannot start with published rings: RX base=%08x TX base=%08x\n",
++			   rx_base, tx_base);
++		return -EBUSY;
++	}
++
++	ret = hsan_pie_disable_rx(pie + PIE_RX_CONTROL, &value);
+ 	rx_head = readl(rx + PIE_RX_READ) & U16_MAX;
+-	if (value == U32_MAX || value == HSAN_MMIO_UNAVAILABLE ||
+-	    value & PIE_RX_ACTIVE || rx_head >= PIE_RING_COUNT)
+-		return -EIO;
++	if (ret || rx_head >= PIE_RING_COUNT) {
++		netdev_err(ndev, "PIE RX cannot start: ctl=%08x producer=%u (%d)\n",
++			   value, rx_head, ret ?: -EIO);
++		return ret ?: -EIO;
++	}
+ 
+ 	ret = hsan_alloc_rings(priv);
+-	if (ret)
++	if (ret) {
++		netdev_err(ndev, "PIE coherent ring allocation failed: %d\n", ret);
+ 		return ret;
++	}
+ 
+ 	for (i = 0; i < 8; i++) {
+ 		writel(1, pie + PIE_RX_MASK(i));
+@@ -1885,12 +1917,16 @@
+ 
+ 	rx_base = readl(priv->rx_regs + PIE_RX_RING);
+ 	tx_base = readl(priv->tx_regs + PIE_TX_RING);
+-	rx_control = readl(priv->pie + PIE_RX_CONTROL);
+-	if (rx_base || tx_base || rx_control == U32_MAX ||
+-	    rx_control == HSAN_MMIO_UNAVAILABLE || rx_control & PIE_RX_ACTIVE) {
+-		netdev_err(ndev, "PIE reset verification failed: RX base=%08x TX base=%08x RX ctl=%08x\n",
+-			   rx_base, tx_base, rx_control);
++	if (rx_base || tx_base) {
++		netdev_err(ndev, "PIE reset verification failed: RX base=%08x TX base=%08x\n",
++			   rx_base, tx_base);
+ 		return -EIO;
++	}
++	ret = hsan_pie_disable_rx(priv->pie + PIE_RX_CONTROL, &rx_control);
++	if (ret) {
++		netdev_err(ndev, "PIE RX disable after reset failed: ctl=%08x (%d)\n",
++			   rx_control, ret);
++		return ret;
+ 	}
+ 
+ 	hsan_free_rings(priv);
+@@ -1941,16 +1977,7 @@
+ 
+ 	/* NAPI can still return RX completions after the producer is stopped. */
+ 	writel(1, priv->pie + PIE_RX_MASK(priv->rx_channel));
+-	rx_control = readl(rx_ctl_reg);
+-	if (rx_control == U32_MAX || rx_control == HSAN_MMIO_UNAVAILABLE) {
+-		rx_ret = -EIO;
+-	} else {
+-		writel(rx_control & ~PIE_RX_ACTIVE, rx_ctl_reg);
+-		rx_ret = readl_poll_timeout(rx_ctl_reg, rx_control,
+-					    !(rx_control & PIE_RX_ACTIVE) &&
+-					    rx_control != HSAN_MMIO_UNAVAILABLE,
+-					    PIE_STOP_POLL_US, PIE_STOP_TIMEOUT_US);
+-	}
++	rx_ret = hsan_pie_disable_rx(rx_ctl_reg, &rx_control);
+ 	if (!rx_ret)
+ 		rx_ret = read_poll_timeout(hsan_rx_completion_drained, drained, drained,
+ 					   PIE_STOP_POLL_US, PIE_STOP_TIMEOUT_US,

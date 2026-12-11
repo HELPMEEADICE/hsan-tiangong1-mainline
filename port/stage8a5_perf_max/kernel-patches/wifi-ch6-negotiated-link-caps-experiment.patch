@@ -1,0 +1,212 @@
+--- a/drivers/net/wireless/hisilicon/hsan-wifi/boot.c
++++ b/drivers/net/wireless/hisilicon/hsan-wifi/boot.c
+@@ -262,6 +262,10 @@
+ module_param_named(band0_sta_caps, tg1_band0_sta_caps, bool, 0444);
+ MODULE_PARM_DESC(band0_sta_caps, "Submit WID 2007 once for the authenticated CH6 AX211 fixture (boot only)");
+ 
++static bool tg1_band0_link_caps;
++module_param_named(band0_link_caps, tg1_band0_link_caps, bool, 0444);
++MODULE_PARM_DESC(band0_link_caps, "Publish the negotiated CH6 AX211 HT/HE handles and WID 2001 (boot only)");
++
+ struct tg1_rx_pool {
+ 	__le64 *entries;
+ 	dma_addr_t entries_dma;
+@@ -327,6 +331,7 @@
+ 	bool protected_ip_rx;
+ 	bool sta_caps_sent;
+ 	u32 band0_caps_rx_generation;
++	bool band0_link_caps;
+ 	bool band0_caps_match;
+ 	bool band0_caps_attempted;
+ 	unsigned long associated_at;
+@@ -4023,8 +4028,44 @@
+ 	return ((rx_map >> 2) & 3) != 3 && ((tx_map >> 2) & 3) != 3 ? 2 : 1;
+ }
+ 
++static const u8 tg1_ch6_ax211[ETH_ALEN] = { 0x70, 0x1a, 0xb8, 0xe7, 0x15, 0x3a };
++
++static bool tg1_band0_ch6_woe_active(const struct tg1_wifi *wifi)
++{
++	const struct cfg80211_chan_def *chandef = &wifi->ap_chandef;
++
++	return tg1_band0_woe_tx && tg1_is_2g(wifi) &&
++	       wifi->ap_vap && wifi->ap_id == TG1_AP_VAP_2G && wifi->woe_selected &&
++	       wifi->protected_ap && !wifi->woe_fault &&
++	       chandef->chan && chandef->chan->band == NL80211_BAND_2GHZ &&
++	       chandef->chan->hw_value == 6 && chandef->width == NL80211_CHAN_WIDTH_20;
++}
++
++static bool tg1_band0_link_caps_match(const struct tg1_wifi *wifi,
++				    const struct station_parameters *params,
++				    const u8 *mac, u16 peer)
++{
++	const struct link_station_parameters *link = &params->link_sta_params;
++	const struct ieee80211_he_cap_elem *he = link->he_capa;
++	const struct ieee80211_ht_cap *ht = link->ht_capa;
++	const u8 *mcs;
++
++	if (!tg1_band0_link_caps || !tg1_band0_ch6_woe_active(wifi) ||
++	    peer != tg1_first_station(wifi) || !ether_addr_equal(mac, tg1_ch6_ax211) ||
++	    !(params->sta_flags_set & BIT(NL80211_STA_FLAG_WME)) ||
++	    (params->sta_flags_set & (BIT(NL80211_STA_FLAG_MFP) | BIT(NL80211_STA_FLAG_AUTHORIZED))) ||
++	    !he || !ieee80211_he_capa_size_ok((const u8 *)he, link->he_capa_len) || !ht ||
++	    FIELD_GET(IEEE80211_HT_AMPDU_PARM_FACTOR, ht->ampdu_params_info) != 3 ||
++	    FIELD_GET(IEEE80211_HT_AMPDU_PARM_DENSITY, ht->ampdu_params_info) != 5)
++		return false;
++
++	mcs = (const u8 *)he + sizeof(*he);
++	return get_unaligned_le16(mcs) == TG1_HE_MCS_2SS_0_11 &&
++	       get_unaligned_le16(mcs + 2) == TG1_HE_MCS_2SS_0_11;
++}
++
+ static int tg1_sta_rates(const struct link_station_parameters *link,
+-			 const struct cfg80211_chan_def *chandef, u8 *rates)
++			 const struct cfg80211_chan_def *chandef, bool band0_link_caps, u8 *rates)
+ {
+ 	const struct ieee80211_ht_cap *ht = link->ht_capa;
+ 	const struct ieee80211_vht_cap *vht = link->vht_capa;
+@@ -4037,7 +4078,7 @@
+ 		memset(rates + 185, 0, 12);
+ 		memcpy(rates + 185, link->supported_rates, link->supported_rates_len);
+ 	}
+-	if (chandef->chan->band != NL80211_BAND_5GHZ) {
++	if (chandef->chan->band != NL80211_BAND_5GHZ && !band0_link_caps) {
+ 		if (he) {
+ 			if (!ieee80211_he_capa_size_ok((const u8 *)he, link->he_capa_len))
+ 				return -EINVAL;
+@@ -4067,7 +4108,7 @@
+ 		put_unaligned_le16(le32_to_cpu(ht->tx_BF_cap_info) & 0x7fff, handle + 20);
+ 		put_unaligned_le16((le32_to_cpu(ht->tx_BF_cap_info) >> 15) & 0x3fff, handle + 22);
+ 	}
+-	if (vht) {
++	if (vht && !band0_link_caps) {
+ 		static const u16 mpdu[] = { 3839, 7935, 11398, 3839 };
+ 		u8 *handle = rates + 116;
+ 		u32 cap = le32_to_cpu(vht->vht_cap_info);
+@@ -4096,7 +4137,10 @@
+ 		memset(rates + 2, 0, 62);
+ 		rates[2] = 1;
+ 		memcpy(rates + 4, he, sizeof(*he));
+-		rates[10] &= IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_80MHZ_IN_5G;
++		if (band0_link_caps)
++			rates[10] = 0;
++		else
++			rates[10] &= IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_80MHZ_IN_5G;
+ 		put_unaligned_le16(rx_map, rates + 21);
+ 		put_unaligned_le16(tx_map, rates + 23);
+ 		memset(rates + 25, 0xff, 8);
+@@ -4133,6 +4177,30 @@
+ 		return 0;
+ 	return chandef->width == NL80211_CHAN_WIDTH_80 ||
+ 	       chandef->width == NL80211_CHAN_WIDTH_160 ? 2 : 1;
++}
++
++static int tg1_sync_band0_link_caps(struct tg1_wifi *wifi, const u8 *rates)
++{
++	u8 user_info[16] = {
++		[4] = TG1_PROTOCOL_HE,
++		[5] = TG1_PROTOCOL_HE,
++		[6] = TG1_PROTOCOL_HE,
++		[11] = 1,
++	};
++	int err;
++
++	memcpy(user_info, rates, sizeof(u16));
++	user_info[2] = rates[143];
++	user_info[3] = rates[144];
++	/* Set the association protocol before WID 2005 and scheduler registration. */
++	err = tg1_configure_vap(wifi, wifi->ap_id, TG1_CFG_STA_INFO, user_info, sizeof(user_info));
++	if (!err)
++		dev_info(wifi->dev,
++			 "Band 0 CH6 link caps WID 2001 VAP %u peer %u protocol %u HT %u/%u HE maps %04x/%04x HE MAC3 %02x\n",
++			 wifi->ap_id, get_unaligned_le16(rates), user_info[6],
++			 user_info[2], user_info[3], get_unaligned_le16(rates + 21),
++			 get_unaligned_le16(rates + 23), rates[7]);
++	return err;
+ }
+ 
+ static int tg1_sync_sta_rates(struct tg1_wifi *wifi, const u8 *rates)
+@@ -4225,25 +4293,18 @@
+ 
+ static bool tg1_band0_caps_context(const struct tg1_wifi *wifi)
+ {
+-	const struct cfg80211_chan_def *chandef = &wifi->ap_chandef;
+-
+-	return tg1_band0_sta_caps && tg1_band0_woe_tx && tg1_is_2g(wifi) &&
+-	       wifi->ap_vap && wifi->ap_id == TG1_AP_VAP_2G && wifi->woe_selected &&
+-	       wifi->protected_ap && !wifi->woe_fault &&
+-	       chandef->chan && chandef->chan->band == NL80211_BAND_2GHZ &&
+-	       chandef->chan->hw_value == 6 && chandef->width == NL80211_CHAN_WIDTH_20;
++	return tg1_band0_sta_caps && tg1_band0_ch6_woe_active(wifi);
+ }
+ 
+ static bool tg1_band0_match_sta_caps(struct tg1_wifi *wifi,
+ 				     const struct link_station_parameters *link,
+ 				     u16 peer, const u8 *mac)
+ {
+-	static const u8 ax211[ETH_ALEN] = { 0x70, 0x1a, 0xb8, 0xe7, 0x15, 0x3a };
+ 	const struct ieee80211_he_cap_elem *he = link->he_capa;
+ 	const u8 *mcs;
+ 	u16 rx_map, tx_map;
+ 
+-	if (!tg1_band0_caps_context(wifi) || !ether_addr_equal(mac, ax211))
++	if (!tg1_band0_caps_context(wifi) || !ether_addr_equal(mac, tg1_ch6_ax211))
+ 		return false;
+ 	if (peer != tg1_first_station(wifi) || !he ||
+ 	    !ieee80211_he_capa_size_ok((const u8 *)he, link->he_capa_len)) {
+@@ -4251,7 +4312,7 @@
+ 			 peer);
+ 		return false;
+ 	}
+-	/* Band 0 WID 2005 contains a synthetic map. Match the association IE. */
++	/* Match the association IE independently of the WID 2005 profile. */
+ 	mcs = (const u8 *)he + sizeof(*he);
+ 	rx_map = get_unaligned_le16(mcs);
+ 	tx_map = get_unaligned_le16(mcs + 2);
+@@ -4272,6 +4333,7 @@
+ 	struct tg1_station *sta;
+ 	u8 frame[TG1_HCC_HEADER + 264] = { [1] = 1, [3] = wifi->ap_id, [6] = TG1_HCC_ADD_STA };
+ 	u8 rates[TG1_STA_RATE_LEN] = {}, state[4] = {};
++	bool band0_link_caps;
+ 	unsigned int i;
+ 	u16 id;
+ 	int err;
+@@ -4308,7 +4370,8 @@
+ 	put_unaligned_le16(id + TG1_LINK_PEER_OFFSET, frame + 240);
+ 	put_unaligned_le16(id, rates);
+ 	rates[197] = wifi->ap_chandef.chan->band == NL80211_BAND_5GHZ ? TG1_PROTOCOL_11A : TG1_PROTOCOL_11G;
+-	err = tg1_sta_rates(link, &wifi->ap_chandef, rates);
++	band0_link_caps = tg1_band0_link_caps_match(wifi, params, mac, id);
++	err = tg1_sta_rates(link, &wifi->ap_chandef, band0_link_caps, rates);
+ 	if (err)
+ 		return err;
+ 	put_unaligned_le16(id, state);
+@@ -4317,7 +4380,10 @@
+ 	mutex_lock(&wifi->chip->state_lock);
+ 	err = tg1_send_sync(wifi, frame, sizeof(frame));
+ 	if (!err) {
+-		err = tg1_sync_sta_rates(wifi, rates);
++		if (band0_link_caps)
++			err = tg1_sync_band0_link_caps(wifi, rates);
++		if (!err)
++			err = tg1_sync_sta_rates(wifi, rates);
+ 		if (!err)
+ 			err = tg1_configure_vap(wifi, wifi->ap_id, TG1_CFG_STA_STATE, state, sizeof(state));
+ 		if (!err && (wifi->native_tx.active || wifi->woe_selected))
+@@ -4333,6 +4399,7 @@
+ 
+ 		spin_lock_bh(&wifi->rx_sta_lock);
+ 		ether_addr_copy(sta->address, mac);
++		sta->band0_link_caps = band0_link_caps;
+ 		sta->band0_caps_match = caps_match;
+ 		sta->id = id;
+ 		sta->flags = params->sta_flags_set;
+@@ -4411,7 +4478,7 @@
+ 	}
+ 	if (link->ht_capa || link->vht_capa || link->he_capa || link->supported_rates_len) {
+ 		memcpy(rates, sta->rates, sizeof(rates));
+-		err = tg1_sta_rates(link, &wifi->ap_chandef, rates);
++		err = tg1_sta_rates(link, &wifi->ap_chandef, sta->band0_link_caps, rates);
+ 		if (!err)
+ 			err = tg1_sync_sta_rates(wifi, rates);
+ 		if (!err)

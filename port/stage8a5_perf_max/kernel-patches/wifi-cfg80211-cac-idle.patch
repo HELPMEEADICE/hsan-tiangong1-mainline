@@ -1,0 +1,33 @@
+--- a/net/wireless/sme.c
++++ b/net/wireless/sme.c
+@@ -679,6 +679,7 @@
+ {
+ 	struct cfg80211_registered_device *rdev;
+ 	struct wireless_dev *wdev;
++	unsigned int link_id;
+ 	bool is_all_idle = true;
+ 
+ 	/*
+@@ -687,7 +688,8 @@
+ 	 * count as new regulatory hints.
+ 	 * Also if there is any other active beaconing interface we
+ 	 * need not issue a disconnect hint and reset any info such
+-	 * as chan dfs state, etc.
++	 * as chan dfs state, etc. A foreground CAC is active before
++	 * the interface starts beaconing and also depends on this state.
+ 	 */
+ 	for_each_rdev(rdev) {
+ 		guard(wiphy)(&rdev->wiphy);
+@@ -696,6 +698,12 @@
+ 			if (wdev->conn || wdev->connected ||
+ 			    cfg80211_beaconing_iface_active(wdev))
+ 				is_all_idle = false;
++
++			for_each_valid_link(wdev, link_id)
++				if (wdev->links[link_id].cac_started) {
++					is_all_idle = false;
++					break;
++				}
+ 		}
+ 	}
+ 

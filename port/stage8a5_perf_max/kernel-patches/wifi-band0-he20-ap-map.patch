@@ -1,0 +1,54 @@
+--- a/drivers/net/wireless/hisilicon/hsan-wifi/boot.c
++++ b/drivers/net/wireless/hisilicon/hsan-wifi/boot.c
+@@ -619,6 +619,15 @@
+ 	return wifi->ap_id == TG1_AP_VAP_2G;
+ }
+ 
++static bool tg1_band0_he20_2ss;
++module_param_named(band0_he20_2ss, tg1_band0_he20_2ss, bool, 0444);
++MODULE_PARM_DESC(band0_he20_2ss, "Enable up to two HE20 spatial streams on Band 0 WOE (boot only)");
++
++static bool tg1_band0_he20_2ss_enabled(const struct tg1_wifi *wifi)
++{
++	return tg1_band0_he20_2ss && tg1_band0_woe_tx && wifi->woe_selected && tg1_is_2g(wifi);
++}
++
+ static bool tg1_high_band_tx(const struct tg1_wifi *wifi)
+ {
+ 	return wifi->native_tx.band || (wifi->woe_selected && !tg1_is_2g(wifi));
+@@ -5649,6 +5658,23 @@
+ 	},
+ };
+ 
++static const struct ieee80211_sband_iftype_data tg1_he20_2g_2ss[] = {
++	{
++		.types_mask = BIT(NL80211_IFTYPE_AP),
++		.he_cap = {
++			.has_he = true,
++			.he_mcs_nss_supp = {
++				.rx_mcs_80 = cpu_to_le16(TG1_HE_MCS_2SS_0_11),
++				.tx_mcs_80 = cpu_to_le16(TG1_HE_MCS_2SS_0_11),
++				.rx_mcs_160 = cpu_to_le16(0xffff),
++				.tx_mcs_160 = cpu_to_le16(0xffff),
++				.rx_mcs_80p80 = cpu_to_le16(0xffff),
++				.tx_mcs_80p80 = cpu_to_le16(0xffff),
++			},
++		},
++	},
++};
++
+ static const struct ieee80211_sband_iftype_data tg1_he_5g[] = {
+ 	{
+ 		.types_mask = BIT(NL80211_IFTYPE_AP),
+@@ -5724,7 +5750,10 @@
+ 	band->ht_cap.mcs.rx_mask[0] = 0xff;
+ 	band->ht_cap.mcs.tx_params = IEEE80211_HT_MCS_TX_DEFINED;
+ 	if (id == NL80211_BAND_2GHZ) {
+-		ieee80211_set_sband_iftype_data(band, tg1_he_2g);
++		if (tg1_band0_he20_2ss_enabled(tg1_wiphy_to_wifi(wiphy)))
++			ieee80211_set_sband_iftype_data(band, tg1_he20_2g_2ss);
++		else
++			ieee80211_set_sband_iftype_data(band, tg1_he_2g);
+ 	} else {
+ 		band->ht_cap.cap = IEEE80211_HT_CAP_SUP_WIDTH_20_40;
+ 		band->ht_cap.mcs.rx_mask[1] = 0xff;

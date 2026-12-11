@@ -1,0 +1,153 @@
+--- a/drivers/net/ethernet/hisilicon/hsan-pie.c
++++ b/drivers/net/ethernet/hisilicon/hsan-pie.c
+@@ -38,2 +38,4 @@
+ #include <linux/unaligned.h>
++#include <linux/udp.h>
++#include <net/ip.h>
+ 
+@@ -93,2 +95,8 @@
+ #define PIE_TX_TYPE		BIT(19)
++/* V300 special/direct format, with offsets in 16-bit words. */
++#define PIE_TX_SPEC_L4_OFFSET	GENMASK(5, 0)
++#define PIE_TX_SPEC_TCP		BIT(8)
++#define PIE_TX_SPEC_L4_CSUM	BIT(9)
++#define PIE_TX_SPEC_IP_CSUM	BIT(3)
++#define PIE_TX_SPEC_L3_OFFSET	GENMASK(29, 24)
+ #define PIE_TX_PORT_MAP		BIT(30)
+@@ -145,2 +153,4 @@
+ 	struct rtnl_link_stats64 stats;
++	u64 tx_ipv4_tcp_csum;
++	u64 tx_ipv4_udp_csum;
+ 	u32 number;
+@@ -233,2 +243,6 @@
+ MODULE_PARM_DESC(woe_rx_full, "Probe the stock PIE RX control mode during WOE cold setup");
++static bool hsan_tx_ipv4_csum;
++module_param_named(tx_ipv4_csum, hsan_tx_ipv4_csum, bool, 0400);
++MODULE_PARM_DESC(tx_ipv4_csum, "Enable CPU TX IPv4 TCP/UDP checksum offload (boot only)");
++
+ static bool hsan_woe_rx_ch1;
+@@ -739,2 +753,77 @@
+ 
++static u8 hsan_tx_csum_protocol(struct sk_buff *skb)
++{
++	struct hsan_tx_ipv4_header {
++		struct ethhdr eth;
++		struct iphdr ip;
++	} __packed buffer;
++	const struct hsan_tx_ipv4_header *header;
++	unsigned int transport_len;
++
++	if (skb->ip_summed != CHECKSUM_PARTIAL || skb->protocol != htons(ETH_P_IP) ||
++	    skb->encapsulation || skb_csum_is_sctp(skb) || skb_vlan_tag_present(skb) ||
++	    skb_is_gso(skb) || skb_network_offset(skb) != ETH_HLEN ||
++	    skb_checksum_start_offset(skb) != (int)sizeof(buffer) || skb->len > ETH_FRAME_LEN)
++		return 0;
++
++	header = skb_header_pointer(skb, 0, sizeof(buffer), &buffer);
++	if (!header || header->eth.h_proto != htons(ETH_P_IP) ||
++	    header->ip.version != 4 || header->ip.ihl != 5 ||
++	    (ntohs(header->ip.frag_off) & (IP_MF | IP_OFFSET)) ||
++	    ntohs(header->ip.tot_len) != skb->len - ETH_HLEN)
++		return 0;
++
++	transport_len = skb->len - sizeof(buffer);
++	if (header->ip.protocol == IPPROTO_TCP) {
++		u8 tcp_buffer[sizeof(struct tcphdr)];
++		const u8 *tcp;
++		unsigned int tcp_words;
++
++		if (skb->csum_offset != offsetof(struct tcphdr, check))
++			return 0;
++		tcp = skb_header_pointer(skb, sizeof(buffer), sizeof(tcp_buffer), tcp_buffer);
++		if (!tcp)
++			return 0;
++		/* The data offset is the high nibble of TCP header byte 12. */
++		tcp_words = tcp[12] >> 4;
++		if (tcp_words >= 5 && tcp_words * 4 <= transport_len)
++			return IPPROTO_TCP;
++	} else if (header->ip.protocol == IPPROTO_UDP) {
++		struct udphdr udp_buffer;
++		const struct udphdr *udp;
++
++		if (skb->csum_offset != offsetof(struct udphdr, check))
++			return 0;
++		udp = skb_header_pointer(skb, sizeof(buffer), sizeof(udp_buffer), &udp_buffer);
++		if (udp && ntohs(get_unaligned(&udp->len)) == transport_len)
++			return IPPROTO_UDP;
++	}
++
++	return 0;
++}
++
++static netdev_features_t hsan_features_check(struct sk_buff *skb, struct net_device *ndev,
++					    netdev_features_t features)
++{
++	if ((features & NETIF_F_IP_CSUM) && !hsan_tx_csum_protocol(skb))
++		features &= ~NETIF_F_IP_CSUM;
++
++	return features;
++}
++
++static void hsan_tx_csum_descriptor(struct hsan_pie_desc *desc, u8 *data, u8 protocol)
++{
++	u32 word3 = PIE_TX_SPEC_L4_CSUM |
++		    FIELD_PREP(PIE_TX_SPEC_L4_OFFSET, (ETH_HLEN + sizeof(struct iphdr)) / 2);
++
++	if (protocol == IPPROTO_TCP)
++		word3 |= PIE_TX_SPEC_TCP;
++
++	/* Match the factory IPv4 header checksum setup. Leave the L4 seed intact. */
++	put_unaligned_be16(0, data + ETH_HLEN + offsetof(struct iphdr, check));
++	desc->words[3] |= cpu_to_le32(word3);
++	desc->words[4] |= cpu_to_le32(PIE_TX_SPEC_IP_CSUM |
++				      FIELD_PREP(PIE_TX_SPEC_L3_OFFSET, ETH_HLEN / 2));
++}
++
+ static netdev_tx_t hsan_start_xmit(struct sk_buff *skb, struct net_device *ndev)
+@@ -746,2 +835,6 @@
+ 	u8 *data;
++	u8 csum_protocol = 0;
++
++	if (hsan_tx_ipv4_csum && (READ_ONCE(ndev->features) & NETIF_F_IP_CSUM))
++		csum_protocol = hsan_tx_csum_protocol(skb);
+ 
+@@ -759,2 +852,4 @@
+ 	if (skb->len > ETH_FRAME_LEN + VLAN_HLEN ||
++	    (hsan_tx_ipv4_csum && skb->ip_summed == CHECKSUM_PARTIAL && !csum_protocol &&
++	     skb_csum_hwoffload_help(skb, 0)) ||
+ 	    skb_copy_bits(skb, 0, data, skb->len)) {
+@@ -768,3 +863,3 @@
+ 
+-	/* Special/direct transmission, one segment, no checksum offload. */
++	/* Special/direct transmission with one coherent DMA buffer. */
+ 	desc = &priv->tx_ring[slot];
+@@ -775,2 +870,9 @@
+ 	desc->words[4] = cpu_to_le32(PIE_TX_PORT_VALID);
++	if (csum_protocol) {
++		hsan_tx_csum_descriptor(desc, data, csum_protocol);
++		if (csum_protocol == IPPROTO_TCP)
++			port->tx_ipv4_tcp_csum++;
++		else
++			port->tx_ipv4_udp_csum++;
++	}
+ 	hsan_tx_post(priv, slot, next, port, len,
+@@ -1347,2 +1449,3 @@
+ 	"woe_rx_ethernet", "woe_rx_raw", "woe_rx_dropped",
++	"pie_tx_ipv4_tcp_csum", "pie_tx_ipv4_udp_csum",
+ 	"pie_rx_consumer", "pie_rx_producer", "pie_rx_doorbell",
+@@ -1389,2 +1492,4 @@
+ 	*data++ = priv->woe_rx_dropped;
++	*data++ = port->tx_ipv4_tcp_csum;
++	*data++ = port->tx_ipv4_udp_csum;
+ 	*data++ = priv->rx_head;
+@@ -1403,2 +1508,3 @@
+ 	.ndo_start_xmit		= hsan_start_xmit,
++	.ndo_features_check	= hsan_features_check,
+ 	.ndo_get_stats64	= hsan_get_stats,
+@@ -4940,2 +5046,6 @@
+ 	ndev->ethtool_ops = &hsan_ethtool_ops;
++	if (hsan_tx_ipv4_csum) {
++		ndev->hw_features |= NETIF_F_IP_CSUM;
++		ndev->features |= NETIF_F_IP_CSUM;
++	}
+ 	ndev->max_mtu = ETH_DATA_LEN;

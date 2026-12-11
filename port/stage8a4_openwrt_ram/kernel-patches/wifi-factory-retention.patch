@@ -1,0 +1,120 @@
+--- a/drivers/net/wireless/hisilicon/hsan-wifi/boot.c
++++ b/drivers/net/wireless/hisilicon/hsan-wifi/boot.c
+@@ -173,6 +173,8 @@
+ #define TG1_LINK_PEER_OFFSET	160
+ #define TG1_FIRST_LINK_STATION	(TG1_FIRST_STATION + TG1_LINK_PEER_OFFSET)
+ #define TG1_EQUIPMENT_LEN	272
++#define TG1_FACTORY_DPD_2G	0x9f47c
++#define TG1_FACTORY_DPD_WORDS	6
+ #define TG1_BEACON_RSN_LEN	64
+ #define TG1_BEACON_MAX_LEN	856
+ #define TG1_BEACON_TEST_LEN	192
+@@ -454,6 +456,10 @@
+ 	u32 mgmt_status;
+ 	u32 data_status;
+ 	u32 factory_status;
++	bool factory_trim_valid;
++	u8 factory_trim_channel;
++	u8 factory_trim_width;
++	u8 factory_trim_digest[SHA256_DIGEST_SIZE];
+ 	u32 tx_table_addr;
+ 	void *tx_sched_table;
+ 	dma_addr_t tx_sched_dma;
+@@ -2139,6 +2145,9 @@
+ 	u8 init[TG1_HCC_HEADER] = { [1] = 1, [4] = TG1_HCC_HEADER };
+ 	int ret;
+ 
++	wifi->factory_trim_valid = false;
++	if (wifi->radio_2g)
++		wifi->radio_2g->factory_trim_valid = false;
+ 	ret = request_firmware(&config, "hi_wifi/tg1-rf-config.bin", wifi->dev);
+ 	if (ret)
+ 		return ret;
+@@ -2516,16 +2525,34 @@
+ 	return 0;
+ }
+ 
+-static int tg1_factory_trim(struct tg1_wifi *wifi)
++static bool tg1_factory_dpd_2g_matches(struct tg1_wifi *wifi, const u8 *normal, const u8 *low)
++{
++	void __iomem *table = wifi->chip->tcm + TG1_FACTORY_DPD_2G;
++	unsigned int i;
++
++	/* The 3515 and 3520 setters write consecutive chip-wide tables. */
++	for (i = 0; i < TG1_FACTORY_DPD_WORDS; i++) {
++		if (readl(table + i * sizeof(u32)) != get_unaligned_le32(normal + i * sizeof(u32)) ||
++		    readl(table + (TG1_FACTORY_DPD_WORDS + i) * sizeof(u32)) !=
++		    get_unaligned_le32(low + i * sizeof(u32)))
++			return false;
++	}
++	return true;
++}
++
++static int tg1_factory_trim(struct tg1_wifi *wifi, u8 band, u8 channel, u8 width)
+ {
+ 	static const char prefix[] = "Hisilicon0  alg:[SUCC]";
+ 	static const struct { u16 operation; u8 words; } records[] = {
+-		{ 3515, 6 }, { 3520, 6 }, { 3516, 19 }, { 3521, 19 },
++		{ 3515, TG1_FACTORY_DPD_WORDS }, { 3520, TG1_FACTORY_DPD_WORDS },
++		{ 3516, 19 }, { 3521, 19 },
+ 		{ 3516, 19 }, { 3521, 19 }, { 3506, 1 }, { 3507, 10 },
+ 	};
+ 	const struct firmware *firmware;
+ 	u8 (*commands)[TG1_EQUIPMENT_LEN];
+ 	char *content, *cursor, *line;
++	const bool retain_2g = !band && tg1_is_2g(wifi);
++	u8 digest[SHA256_DIGEST_SIZE];
+ 	unsigned int i, words;
+ 	int err;
+ 
+@@ -2579,6 +2606,19 @@
+ 	if (cursor && *strim(cursor)) {
+ 		err = -EINVAL;
+ 		goto free;
++	}
++	if (retain_2g) {
++		sha256(firmware->data, firmware->size, digest);
++		if (wifi->factory_trim_valid && wifi->factory_trim_channel == channel &&
++		    wifi->factory_trim_width == width &&
++		    !memcmp(wifi->factory_trim_digest, digest, sizeof(digest)) &&
++		    tg1_factory_dpd_2g_matches(wifi, commands[0] + 12, commands[1] + 12)) {
++			/* Stock provisions factory data at firmware init. Channel tune reloads it. */
++			dev_info(wifi->dev, "WCPU retained factory WLAN trim 3515 on VAP %u channel %u width code %u\n",
++				 wifi->ap_id, channel, width);
++			goto free;
++		}
++		wifi->factory_trim_valid = false;
+ 	}
+ 	for (i = 0; i < ARRAY_SIZE(records); i++) {
+ 		wifi->factory_status = 0;
+@@ -2599,6 +2639,12 @@
+ 			 records[i].operation, wifi->ap_id);
+ 	}
+ 	WRITE_ONCE(wifi->factory_id, 0);
++	if (!err && retain_2g && tg1_factory_dpd_2g_matches(wifi, commands[0] + 12, commands[1] + 12)) {
++		wifi->factory_trim_channel = channel;
++		wifi->factory_trim_width = width;
++		memcpy(wifi->factory_trim_digest, digest, sizeof(digest));
++		wifi->factory_trim_valid = true;
++	}
+ free:
+ 	kfree(commands);
+ 	kfree(content);
+@@ -2763,7 +2809,7 @@
+ 		err = tg1_configure_vap(wifi, TG1_AP_VAP, TG1_CFG_VAP_STATE,
+ 					&wait_start, sizeof(wait_start));
+ 	if (!err)
+-		err = tg1_factory_trim(wifi);
++		err = tg1_factory_trim(wifi, 1, 36, 7);
+ 	if (!err)
+ 		err = tg1_dfs_calibration_mode(wifi, 3);
+ 	if (!err)
+@@ -3045,7 +3091,7 @@
+ 			goto unlock;
+ 		err = tg1_set_channel(wifi, wifi->ap_id, band, chan->hw_value, width);
+ 		if (!err)
+-			err = tg1_factory_trim(wifi);
++			err = tg1_factory_trim(wifi, band, chan->hw_value, width);
+ 	}
+ 	if (!err)
+ 		err = tg1_configure_vap(wifi, wifi->ap_id, TG1_CFG_SSID, ssid, sizeof(ssid));

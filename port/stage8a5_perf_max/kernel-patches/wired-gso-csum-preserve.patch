@@ -1,0 +1,97 @@
+--- a/drivers/net/ethernet/hisilicon/hsan-pie.c
++++ b/drivers/net/ethernet/hisilicon/hsan-pie.c
+@@ -38,6 +38,7 @@
+ #include <linux/unaligned.h>
+ #include <linux/udp.h>
+ #include <net/ip.h>
++#include <net/tcp.h>
+ 
+ #include "hsan-woe-fam.h"
+ #include "hsan-woe-tx.h"
+@@ -248,2 +249,6 @@
+ 
++static bool hsan_tx_gso_csum;
++module_param_named(tx_gso_csum, hsan_tx_gso_csum, bool, 0400);
++MODULE_PARM_DESC(tx_gso_csum, "Preserve IPv4 TCP checksums across CPU software GSO (boot only)");
++
+ static bool hsan_woe_rx_ch1;
+@@ -809,2 +814,54 @@
+ 
++static bool hsan_tx_gso_tcp4_csum(struct sk_buff *skb, struct net_device *ndev)
++{
++	struct hsan_tx_gso_headers {
++		struct ethhdr eth;
++		struct iphdr ip;
++		struct tcphdr tcp;
++	} __packed buffer;
++	const struct hsan_tx_gso_headers *header;
++	const struct skb_shared_info *shinfo = skb_shinfo(skb);
++	const unsigned int l4 = ETH_HLEN + sizeof(struct iphdr);
++	unsigned int tcp_len, payload, mss, segments, mtu;
++	__sum16 seed;
++
++	if (shinfo->gso_type != SKB_GSO_TCPV4 || skb_has_frag_list(skb) ||
++	    skb->ip_summed != CHECKSUM_PARTIAL || skb->protocol != htons(ETH_P_IP) ||
++	    skb->encapsulation || skb_csum_is_sctp(skb) || skb_vlan_tag_present(skb) ||
++	    !skb_mac_header_was_set(skb) || skb_mac_header(skb) != skb->data ||
++	    skb_network_offset(skb) != ETH_HLEN || !skb_transport_header_was_set(skb) ||
++	    skb_transport_offset(skb) != l4 || skb_checksum_start_offset(skb) != (int)l4 ||
++	    skb->csum_offset != offsetof(struct tcphdr, check) ||
++	    skb_headlen(skb) < sizeof(buffer) || skb->len > ETH_HLEN + IP_MAX_MTU)
++		return false;
++
++	header = skb_header_pointer(skb, 0, sizeof(buffer), &buffer);
++	if (!header || header->eth.h_proto != htons(ETH_P_IP) ||
++	    header->ip.version != 4 || header->ip.ihl != 5 ||
++	    header->ip.protocol != IPPROTO_TCP ||
++	    (ntohs(header->ip.frag_off) & (IP_MF | IP_OFFSET)) ||
++	    ntohs(header->ip.tot_len) != skb->len - ETH_HLEN ||
++	    header->tcp.syn || header->tcp.rst || header->tcp.urg)
++		return false;
++
++	tcp_len = header->tcp.doff * 4;
++	if (tcp_len < sizeof(struct tcphdr) || skb_headlen(skb) < l4 + tcp_len)
++		return false;
++
++	mss = shinfo->gso_size;
++	segments = shinfo->gso_segs;
++	mtu = min_t(unsigned int, READ_ONCE(ndev->mtu), ETH_DATA_LEN);
++	if (!mss || sizeof(struct iphdr) + tcp_len + mss > mtu ||
++	    segments < 2 || segments > 64)
++		return false;
++
++	payload = skb->len - l4 - tcp_len;
++	if (payload <= (segments - 1) * mss || payload > segments * mss)
++		return false;
++
++	/* TCP GSO adjusts the aggregate pseudo-header seed for each segment. */
++	seed = ~tcp_v4_check(skb->len - l4, header->ip.saddr, header->ip.daddr, 0);
++	return header->tcp.check == seed;
++}
++
+ static netdev_features_t hsan_features_check(struct sk_buff *skb, struct net_device *ndev,
+@@ -812,6 +869,15 @@
+ {
+-	if ((features & NETIF_F_IP_CSUM) && !hsan_tx_csum_protocol(skb))
+-		features &= ~NETIF_F_IP_CSUM;
+-
+-	return features;
++	if (!(features & NETIF_F_IP_CSUM))
++		return features;
++
++	if (hsan_tx_gso_csum && skb_is_gso(skb)) {
++		/* The core must run software segmentation before the driver. */
++		features &= ~NETIF_F_GSO_MASK;
++		if (hsan_tx_gso_tcp4_csum(skb, ndev))
++			return features;
++	} else if (hsan_tx_csum_protocol(skb)) {
++		return features;
++	}
++
++	return features & ~NETIF_F_IP_CSUM;
+ }
+@@ -856,3 +922,3 @@
+ 	data = priv->tx_buf + slot * PIE_BUFFER_SIZE;
+-	if (skb->len > ETH_FRAME_LEN + VLAN_HLEN ||
++	if (unlikely(skb_is_gso(skb)) || skb->len > ETH_FRAME_LEN + VLAN_HLEN ||
+ 	    (hsan_tx_ipv4_csum && skb->ip_summed == CHECKSUM_PARTIAL && !csum_protocol &&

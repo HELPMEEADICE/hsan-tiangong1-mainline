@@ -1,0 +1,10 @@
+--- a/arch/arm/boot/dts/hisilicon/hsan-tiangong1-hbmb-stage6m.dts
++++ b/arch/arm/boot/dts/hisilicon/hsan-tiangong1-hbmb-stage6m.dts
+@@ -6,6 +6,7 @@
+ 		compatible = "arm,pl310-cache";
+ 		reg = <0x7f000000 0x1000>;
+ 		cache-unified;
++		arm,shared-override;
+ 		cache-level = <2>;
+ 		/* Keep the existing board DTB phandles stable for A/B. */
+ 		phandle = <0x13>;

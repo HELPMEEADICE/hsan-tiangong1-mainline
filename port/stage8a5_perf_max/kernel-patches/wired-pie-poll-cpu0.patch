@@ -1,0 +1,66 @@
+--- a/drivers/net/ethernet/hisilicon/hsan-pie.c
++++ b/drivers/net/ethernet/hisilicon/hsan-pie.c
+@@ -32,6 +32,7 @@
+ #include <linux/seq_file.h>
+ #include <linux/sizes.h>
+ #include <linux/slab.h>
++#include <linux/smp.h>
+ #include <linux/string.h>
+ #include <linux/tcp.h>
+ #include <linux/uaccess.h>
+@@ -1157,6 +1158,46 @@
+ }
+ EXPORT_SYMBOL_GPL(hsan_pie_woe_unbind_rx);
+ 
++static bool hsan_poll_cpu0;
++module_param_named(poll_cpu0, hsan_poll_cpu0, bool, 0400);
++MODULE_PARM_DESC(poll_cpu0, "Pin the PIE NAPI polling timer to CPU0 (boot only)");
++
++struct hsan_poll_start {
++	struct hrtimer *timer;
++	ktime_t interval;
++	unsigned int cpu;
++};
++
++static void hsan_start_pinned_poll(void *context)
++{
++	struct hsan_poll_start *start = context;
++
++	start->cpu = smp_processor_id();
++	hrtimer_start(start->timer, start->interval, HRTIMER_MODE_REL_PINNED);
++}
++
++static void hsan_start_poll(struct hsan_pie *priv, struct net_device *ndev, ktime_t interval)
++{
++	if (hsan_poll_cpu0) {
++		struct hsan_poll_start start = {
++			.timer = &priv->timer,
++			.interval = interval,
++		};
++		int ret;
++
++		/* Pinning takes effect when the timer is started on its target CPU. */
++		ret = smp_call_function_single(0, hsan_start_pinned_poll, &start, true);
++		if (!ret) {
++			netdev_info(ndev, "PIE: NAPI poll timer pinned to CPU%u (%lld us)\n",
++				    start.cpu, ktime_to_us(interval));
++			return;
++		}
++		netdev_warn(ndev, "PIE: CPU0 NAPI timer pin failed (%d), using unpinned polling\n",
++			    ret);
++	}
++	hrtimer_start(&priv->timer, interval, HRTIMER_MODE_REL);
++}
++
+ static int hsan_start_rings(struct hsan_pie *priv, struct net_device *ndev)
+ {
+ 	void __iomem *pie = priv->pie;
+@@ -1228,7 +1269,7 @@
+ 		    PIE_RING_COUNT, sizeof(*priv->tx_ring), &priv->tx_dma,
+ 		    &priv->rx_dma, first, priv->rx_head);
+ 	napi_enable(&priv->napi);
+-	hrtimer_start(&priv->timer, ns_to_ktime(PIE_POLL_NS), HRTIMER_MODE_REL);
++	hsan_start_poll(priv, ndev, ns_to_ktime(PIE_POLL_NS));
+ 	return 0;
+ }
+ 

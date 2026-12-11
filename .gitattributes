@@ -43,3 +43,13 @@ port/stage6v_multiflow/**/*.patch whitespace=cr-at-eol,-blank-at-eol,-blank-at-e
 # Preserve Stage 8a source snapshots and their SHA-256 manifest.
 port/stage8a_openwrt_ram/** -text whitespace=cr-at-eol
 port/stage8a_openwrt_ram/**/*.patch whitespace=cr-at-eol,-blank-at-eol,-blank-at-eof,-space-before-tab
+
+# Preserve Stage 8a-2 through 8a-5 snapshots and their checksums.
+port/stage8a2_openwrt_ram/** -text whitespace=cr-at-eol
+port/stage8a2_openwrt_ram/**/*.patch whitespace=cr-at-eol,-blank-at-eol,-blank-at-eof,-space-before-tab
+port/stage8a3_openwrt_ram/** -text whitespace=cr-at-eol
+port/stage8a3_openwrt_ram/**/*.patch whitespace=cr-at-eol,-blank-at-eol,-blank-at-eof,-space-before-tab
+port/stage8a4_openwrt_ram/** -text whitespace=cr-at-eol
+port/stage8a4_openwrt_ram/**/*.patch whitespace=cr-at-eol,-blank-at-eol,-blank-at-eof,-space-before-tab
+port/stage8a5_perf_max/** -text whitespace=cr-at-eol
+port/stage8a5_perf_max/**/*.patch whitespace=cr-at-eol,-blank-at-eol,-blank-at-eof,-space-before-tab

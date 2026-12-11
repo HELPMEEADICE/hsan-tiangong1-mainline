@@ -1,0 +1,22 @@
+--- a/lib/netifd/wireless/mac80211.sh
++++ b/lib/netifd/wireless/mac80211.sh
+@@ -98,10 +98,16 @@ function setup_phy(phy, config, data) {
+ 	else
+ 		config.txpower = 'auto';
+ 
++	let driver = fs.readlink(`/sys/class/ieee80211/${phy}/device/driver`);
++	let hsan = driver && fs.basename(driver) == 'hsan-tg1-wifi';
++	// HSAN firmware owns the default antenna, distance and transmit power.
+ 	log(`Configuring '${phy}' txantenna: ${config.txantenna}, rxantenna: ${config.rxantenna} distance: ${config.distance}`);
+-	system(`iw phy ${phy} set antenna ${config.txantenna} ${config.rxantenna}`);
+-	system(`iw phy ${phy} set distance ${config.distance}`);
+-	system(`iw phy ${phy} set txpower ${config.txpower}`);
++	if (!hsan || config.txantenna != 0xffffffff || config.rxantenna != 0xffffffff)
++		system(`iw phy ${phy} set antenna ${config.txantenna} ${config.rxantenna}`);
++	if (!hsan || config.distance)
++		system(`iw phy ${phy} set distance ${config.distance}`);
++	if (!hsan || config.txpower != 'auto')
++		system(`iw phy ${phy} set txpower ${config.txpower}`);
+ 
+ 	if (config.frag)
+ 		system(`iw phy ${phy} set frag ${config.frag}`);

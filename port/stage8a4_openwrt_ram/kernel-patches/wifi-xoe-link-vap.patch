@@ -1,0 +1,20 @@
+--- a/drivers/net/wireless/hisilicon/hsan-wifi/woe-station.c
++++ b/drivers/net/wireless/hisilicon/hsan-wifi/woe-station.c
+@@ -25,6 +25,7 @@
+ #define WOE_LINK_HW_USER	GENMASK(24, 16)
+ #define WOE_LINK_PORT_ENABLED	BIT(9)
+ #define WOE_LINK_VAP_CAP	BIT(8)
++#define WOE_LINK_PFE_VAP	GENMASK(7, 0)
+ #define WOE_USER_LINK_PEER	GENMASK(8, 0)
+ #define WOE_USER_LINK_VAP	GENMASK(13, 9)
+ #define WOE_USER_LINK_BAND	GENMASK(15, 14)
+@@ -119,7 +120,8 @@ int hsan_woe_station_publish(struct hsan_woe_cop_mailbox *cop,
+ 	const u8 link_vap = station->band0 ? HSAN_WOE_BAND0_AP_VAP : 0;
+ 	const u32 pn[] = { 0, 1 };
+ 	const u32 link = WOE_LINK_VALID | FIELD_PREP(WOE_LINK_SLOT, band) | WOE_LINK_PRIMARY |
+-			 FIELD_PREP(WOE_LINK_HW_USER, hw_user) | WOE_LINK_VAP_CAP;
++			 FIELD_PREP(WOE_LINK_HW_USER, hw_user) | WOE_LINK_VAP_CAP |
++			 FIELD_PREP(WOE_LINK_PFE_VAP, vap);
+ 	u32 user[] = {
+ 		BIT(23) | BIT(18),
+ 		0xfffc0000,

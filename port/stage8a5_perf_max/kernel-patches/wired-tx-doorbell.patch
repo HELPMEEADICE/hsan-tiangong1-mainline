@@ -1,0 +1,97 @@
+--- a/drivers/net/ethernet/hisilicon/hsan-pie.c
++++ b/drivers/net/ethernet/hisilicon/hsan-pie.c
+@@ -127,2 +127,3 @@
+ #define HBMB_LAN2		10
++#define PIE_CPU_TX_BATCH	8
+ #define HBMB_LAN1		11
+@@ -199,2 +200,3 @@
+ 	unsigned int tx_head;
++	unsigned int tx_published;
+ 	unsigned int tx_tail;
+@@ -205,2 +207,4 @@
+ 	u64 tx_wraps;
++	u64 tx_doorbells;
++	u64 tx_deferred;
+ 	u64 rx_wraps;
+@@ -227,2 +231,6 @@
+ MODULE_PARM_DESC(woe_bench, "Defer FAM publication to the watchdog-gated WOE owner");
++static bool hsan_tx_batch_doorbell;
++module_param_named(tx_batch_doorbell, hsan_tx_batch_doorbell, bool, 0400);
++MODULE_PARM_DESC(tx_batch_doorbell, "Batch CPU TX doorbells when xmit_more is set (boot only)");
++
+ static bool hsan_woe_tx_ch1;
+@@ -664,2 +672,15 @@
+ 
++/* Publish the contiguous interval of prepared descriptors on the shared ring. */
++static void hsan_tx_publish(struct hsan_pie *priv)
++{
++	lockdep_assert_held(&priv->lock);
++	if (priv->tx_published == priv->tx_head)
++		return;
++
++	dma_wmb();
++	writel(priv->tx_head, priv->tx_regs + PIE_TX_WRITE);
++	priv->tx_published = priv->tx_head;
++	priv->tx_doorbells++;
++}
++
+ /* The hardware read index advances after consuming the TX descriptor. */
+@@ -670,3 +691,3 @@
+ 
+-	while (priv->tx_tail != head && priv->tx_tail != priv->tx_head) {
++	while (priv->tx_tail != head && priv->tx_tail != priv->tx_published) {
+ 		struct hsan_tx_slot *slot = &priv->tx[priv->tx_tail];
+@@ -704,2 +725,5 @@
+ 	spin_lock(&priv->lock);
++	/* A qdisc may stop before issuing its next xmit_more packet. */
++	if (hsan_tx_batch_doorbell)
++		hsan_tx_publish(priv);
+ 	hsan_tx_complete(priv);
+@@ -735,4 +759,2 @@
+ 	WRITE_ONCE(priv->tx_ring[slot].words[0], control);
+-	dma_wmb();
+-	writel(next, priv->tx_regs + PIE_TX_WRITE);
+ }
+@@ -753,2 +775,3 @@
+ 		netif_stop_queue(ndev);
++		hsan_tx_publish(priv);
+ 		spin_unlock(&priv->lock);
+@@ -761,2 +784,3 @@
+ 		port->stats.tx_dropped++;
++		hsan_tx_publish(priv);
+ 		spin_unlock(&priv->lock);
+@@ -779,2 +803,8 @@
+ 		netif_stop_queue(ndev);
++	if (!hsan_tx_batch_doorbell || !netdev_xmit_more() ||
++	    netif_queue_stopped(ndev) ||
++	    ((next - priv->tx_published) & (ARRAY_SIZE(priv->tx) - 1)) >= PIE_CPU_TX_BATCH)
++		hsan_tx_publish(priv);
++	else
++		priv->tx_deferred++;
+ 	spin_unlock(&priv->lock);
+@@ -841,2 +871,4 @@
+ 	hsan_tx_post(priv, slot, next, NULL, skb->len, image[0]);
++	/* WOE always publishes immediately, including any preceding CPU slots. */
++	hsan_tx_publish(priv);
+ 	if (priv->woe_tx_posted <= 4)
+@@ -1204,2 +1236,3 @@
+ 	priv->tx_head = first;
++	priv->tx_published = first;
+ 	priv->tx_tail = first;
+@@ -1286,2 +1319,7 @@
+ 	netif_tx_disable(ndev);
++	if (hsan_tx_batch_doorbell) {
++		spin_lock_bh(&priv->lock);
++		hsan_tx_publish(priv);
++		spin_unlock_bh(&priv->lock);
++	}
+ 
+@@ -1343,2 +1381,3 @@
+ 	"pie_tx_ring_wraps", "pie_rx_ring_wraps",
++	"pie_tx_doorbells", "pie_tx_deferred",
+ 	"pie_tx_ring_peak", "pie_rx_ring_peak",
+@@ -1379,2 +1418,4 @@
+ 	*data++ = priv->rx_wraps;
++	*data++ = priv->tx_doorbells;
++	*data++ = priv->tx_deferred;
+ 	*data++ = priv->tx_peak;

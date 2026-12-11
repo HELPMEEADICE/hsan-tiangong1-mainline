@@ -1,0 +1,35 @@
+--- a/drivers/net/wireless/hisilicon/hsan-wifi/boot.c
++++ b/drivers/net/wireless/hisilicon/hsan-wifi/boot.c
+@@ -245,6 +245,10 @@
+ module_param_named(he160_rx_amsdu, tg1_he160_rx_amsdu, bool, 0444);
+ MODULE_PARM_DESC(he160_rx_amsdu, "Accept requested WOE RX A-MSDU on Band 1 HE160 TID 0 (boot only)");
+ 
++static bool tg1_band0_rx_amsdu;
++module_param_named(band0_rx_amsdu, tg1_band0_rx_amsdu, bool, 0444);
++MODULE_PARM_DESC(band0_rx_amsdu, "Accept requested WOE RX A-MSDU for the CH6 AX211 fixture (boot only)");
++
+ static bool tg1_band0_no_rx_ba;
+ module_param_named(band0_no_rx_ba, tg1_band0_no_rx_ba, bool, 0600);
+ MODULE_PARM_DESC(band0_no_rx_ba, "Decline new WOE RX Block Ack sessions on Band 0");
+@@ -4528,6 +4532,7 @@
+ 
+ static void tg1_ba_handle_action(struct tg1_wifi *wifi, const u8 *mpdu)
+ {
++	static const u8 ax211_ch6[ETH_ALEN] = { 0x70, 0x1a, 0xb8, 0xe7, 0x15, 0x3a };
+ 	const u8 *body = mpdu + 24;
+ 	struct tg1_station *sta;
+ 	u16 param, requested, window, status;
+@@ -4614,6 +4619,13 @@
+ 				 !tid && sta->rates[2] &&
+ 				 wifi->ap_chandef.width == NL80211_CHAN_WIDTH_160 &&
+ 				 (sta->rates[10] & IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G);
++		if (tg1_band0_rx_amsdu && tg1_is_2g(wifi) && status == WLAN_STATUS_SUCCESS &&
++		    amsdu_requested && wifi->woe_selected && !tid && requested == 64 && sta->rates[2] &&
++		    wifi->ap_chandef.width == NL80211_CHAN_WIDTH_20 && wifi->ap_chandef.chan &&
++		    wifi->ap_chandef.chan->hw_value == 6 && wifi->protected_ap &&
++		    sta->pairwise_key && sta->woe_ptk_generation && sta->id == tg1_first_station(wifi) &&
++		    ether_addr_equal(sta->address, ax211_ch6))
++			amsdu_accepted = true;
+ 		if (tg1_ba_send_addba(wifi, sta, WLAN_ACTION_ADDBA_RESP, body[2], tid,
+ 				      window, ssn, status, amsdu_accepted)) {
+ 			if (ba)

@@ -1,0 +1,119 @@
+--- a/drivers/net/ethernet/hisilicon/hsan-pie.c
++++ b/drivers/net/ethernet/hisilicon/hsan-pie.c
+@@ -109,6 +109,7 @@
+ #define PIE_BUFFER_SIZE		2048
+ #define PIE_WOE_TX_HEADROOM	2
+ #define PIE_RX_PREFIX_BYTES	16
++#define PIE_RX_SKB_ALIGN_PAD	16
+ #define PIE_RX_REFILL_BATCH	4
+ #define PIE_RX_SOURCE_PORT	GENMASK(15, 11)
+ #define PIE_RX_REASON		GENMASK(6, 0)
+@@ -153,6 +154,7 @@
+ 	struct hsan_pie *pie;
+ 	struct net_device *ndev;
+ 	u64 tx_paged_skb_posted;
++	u64 rx_skb_align_packets;
+ 	void __iomem *mac;
+ 	struct rtnl_link_stats64 stats;
+ 	u64 tx_ipv4_tcp_csum;
+@@ -253,6 +255,10 @@
+ module_param_named(rx_copy_unroll64, hsan_rx_copy_unroll64, bool, 0400);
+ MODULE_PARM_DESC(rx_copy_unroll64, "Use unrolled scalar copy for aligned inline wired RX (boot only)");
+ 
++static bool hsan_rx_skb_align;
++module_param_named(rx_skb_align, hsan_rx_skb_align, bool, 0400);
++MODULE_PARM_DESC(rx_skb_align, "Match wired RX skb payload and DMA burst alignment (boot only)");
++
+ static bool hsan_woe_rx_full;
+ module_param_named(woe_rx_full, hsan_woe_rx_full, bool, 0400);
+ MODULE_PARM_DESC(woe_rx_full, "Probe the stock PIE RX control mode during WOE cold setup");
+@@ -679,6 +685,27 @@
+ 	return false;
+ }
+ 
++static bool hsan_rx_skb_align_frame(const struct hsan_pie_desc *desc,
++				    unsigned int length, bool inline_prefix)
++{
++	/* The first halfword in prefix bytes 12-15 is the EtherType. */
++	return inline_prefix && length == ETH_FRAME_LEN &&
++	       (le32_to_cpu(desc->words[6]) >> 16) == ETH_P_IP;
++}
++
++static bool hsan_rx_skb_reserve_align(struct sk_buff *skb, const void *source,
++				      unsigned int length)
++{
++	if (skb_tailroom(skb) < length + PIE_RX_SKB_ALIGN_PAD)
++		return false;
++	if ((((unsigned long)skb->data + PIE_RX_PREFIX_BYTES +
++	      PIE_RX_SKB_ALIGN_PAD) ^ (unsigned long)source) & 31)
++		return false;
++
++	skb_reserve(skb, PIE_RX_SKB_ALIGN_PAD);
++	return true;
++}
++
+ static int hsan_rx_poll(struct hsan_pie *priv, int budget)
+ {
+ 	void __iomem *rx = priv->rx_regs;
+@@ -687,6 +714,8 @@
+ 	int done = 0;
+ 	unsigned int pending = 0, last = 0, doorbells = 0;
+ 	bool try_aligned = hsan_rx_copy_unroll64_enabled(priv);
++	bool align_skb = hsan_rx_skb_align && priv->rx_channel == 0 &&
++			 priv->rx_headroom == 130;
+ 	unsigned int unrolled_copies = 0;
+ 
+ 	spin_lock(&priv->lock);
+@@ -703,6 +732,7 @@
+ 		u32 word2;
+ 		bool inline_prefix;
+ 		bool woe_source, bad_length, bad_desc;
++		bool align_frame = false;
+ 
+ 		if (status & PIE_DESC_OWN)
+ 			break;
+@@ -752,15 +782,22 @@
+ 		} else if (!port->running) {
+ 			priv->inactive_port++;
+ 		} else {
+-			if (!bad_desc)
+-				skb = napi_alloc_skb(&priv->napi, length);
++			if (!bad_desc) {
++				align_frame = align_skb &&
++					      hsan_rx_skb_align_frame(desc, length, inline_prefix);
++				skb = napi_alloc_skb(&priv->napi,
++						     length + (align_frame ? PIE_RX_SKB_ALIGN_PAD : 0));
++			}
+ 			if (skb) {
++				const void *payload = priv->rx_buf + hsan_rx_offset(priv, slot);
++
++				if (align_frame && hsan_rx_skb_reserve_align(skb, payload, length))
++					port->rx_skb_align_packets++;
+ 				skb->dev = port->ndev;
+ 				if (inline_prefix)
+ 					hsan_rx_prefix(skb, desc);
+-				unrolled_copies += hsan_rx_copy_payload(skb,
+-					priv->rx_buf + hsan_rx_offset(priv, slot), dma_len,
+-					try_aligned && inline_prefix);
++				unrolled_copies += hsan_rx_copy_payload(skb, payload, dma_len,
++								      try_aligned && inline_prefix);
+ 				skb->protocol = eth_type_trans(skb, port->ndev);
+ 				port->stats.rx_packets++;
+ 				port->stats.rx_bytes += length;
+@@ -1682,7 +1719,7 @@
+ 	"pie_tx_ring_peak", "pie_rx_ring_peak",
+ 	"pie_bad_desc", "pie_unknown_source", "pie_inactive_source",
+ 	"pie_rx_refill_doorbells", "pie_rx_refill_descs",
+-	"pie_rx_copy_unrolled_packets",
++	"pie_rx_copy_unrolled_packets", "pie_rx_skb_align_packets",
+ 	"woe_tx_posted", "woe_tx_reclaimed",
+ 	"woe_rx_ethernet", "woe_rx_raw", "woe_rx_dropped",
+ 	"pie_tx_ipv4_tcp_csum", "pie_tx_ipv4_udp_csum",
+@@ -1727,6 +1764,7 @@
+ 	*data++ = priv->rx_refill_doorbells;
+ 	*data++ = priv->rx_refill_descs;
+ 	*data++ = priv->rx_aligned_copy_packets;
++	*data++ = port->rx_skb_align_packets;
+ 	*data++ = priv->woe_tx_posted;
+ 	*data++ = priv->woe_tx_reclaimed;
+ 	*data++ = priv->woe_rx_ethernet;

@@ -1,0 +1,20 @@
+--- a/usr/share/hostap/hostapd.uc
++++ b/usr/share/hostap/hostapd.uc
+@@ -534,6 +534,17 @@ function iface_reload_config(name, phydev, config, old_config)
+ 	if (!old_config.bss || !old_config.bss[0])
+ 		return false;
+ 
++	let old_bss = old_config.bss[0];
++	let new_bss = config.bss[0];
++	let fixed_ifname = { phy0: "wlan0", phy1: "wlan1" }[phy];
++	if (fixed_ifname && old_bss.ifname == fixed_ifname && new_bss.ifname == fixed_ifname &&
++	    !old_bss.mld_ap && !new_bss.mld_ap &&
++	    trim(readfile("/tmp/sysinfo/board_name") ?? "") == "hsan,tiangong1-hbmb" &&
++	    !is_equal(bss_remove_file_fields(old_bss), bss_remove_file_fields(new_bss))) {
++		// The HSAN AP stops during an in-place reconfiguration of the fixed netdev.
++		return false;
++	}
++
+ 	let iface = hostapd.interfaces[name];
+ 	let iface_name = old_config.bss[0].ifname;
+ 	if (!iface) {

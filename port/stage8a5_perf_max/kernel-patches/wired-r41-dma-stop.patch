@@ -1,0 +1,404 @@
+--- a/drivers/net/ethernet/hisilicon/hsan-pie.c
++++ b/drivers/net/ethernet/hisilicon/hsan-pie.c
+@@ -142,6 +142,8 @@
+ #define HBMB_LAN1		11
+ #define HBMB_PORTS		2
+ #define PIE_POLL_NS		125000
++#define PIE_STOP_POLL_US	125
++#define PIE_STOP_TIMEOUT_US	20000
+ 
+ struct hsan_pie_desc {
+ 	__le32 words[8];
+@@ -191,6 +193,7 @@
+ };
+ 
+ struct hsan_pie {
++	struct device *dev;
+ 	struct hsan_port *ports[HBMB_PORTS];
+ 	void __iomem *pie;
+ 	void __iomem *tx_regs;
+@@ -209,6 +212,7 @@
+ 	void __iomem *woe_ofc_control;
+ 	void __iomem *woe_ips_control;
+ 	struct reset_control *woe_datapath_reset;
++	struct reset_control *pie_reset;
+ 	struct resource woe_buffers;
+ 	struct hsan_woe_fam woe_fam;
+ 	struct hsan_woe_rx_handler __rcu *woe_rx;
+@@ -252,7 +256,7 @@
+ 	struct hsan_rx_slot0 rx_slot0;
+ 	unsigned int tx_peak;
+ 	unsigned int rx_peak;
+-	bool initialized;
++	bool dma_fault;
+ 	bool woe_fam_ready;
+ 	bool woe_ft_fault;
+ };
+@@ -1561,6 +1565,11 @@
+ 	spin_unlock_bh(&priv->lock);
+ 	for (retries = 0; retries < 100; retries++) {
+ 		spin_lock_bh(&priv->lock);
++		if (!priv->ports[0]->running) {
++			spin_unlock_bh(&priv->lock);
++			ret = -ENETDOWN;
++			goto unlock;
++		}
+ 		if (tx) {
+ 			hsan_tx_complete(priv);
+ 			retired = priv->woe_tx_reclaimed;
+@@ -1679,55 +1688,115 @@
+ 	hrtimer_start(&priv->timer, interval, HRTIMER_MODE_REL);
+ }
+ 
++static int hsan_pie_reset(struct hsan_pie *priv)
++{
++	int ret;
++
++	ret = reset_control_assert(priv->pie_reset);
++	if (ret)
++		return ret;
++	udelay(20);
++	return reset_control_deassert(priv->pie_reset);
++}
++
++static void hsan_free_rings(struct hsan_pie *priv)
++{
++	size_t ring_size = PIE_RING_COUNT * sizeof(struct hsan_pie_desc);
++	size_t rx_size = (PIE_RING_COUNT + priv->rx_slot0.enabled) * priv->rx_stride;
++	struct device *dev = priv->dev;
++
++	if (priv->rx_buf)
++		dma_free_coherent(dev, rx_size, priv->rx_buf, priv->rx_buf_dma);
++	if (priv->tx_buf)
++		dma_free_coherent(dev, PIE_RING_COUNT * PIE_BUFFER_SIZE,
++				  priv->tx_buf, priv->tx_buf_dma);
++	if (priv->rx_ring)
++		dma_free_coherent(dev, ring_size, priv->rx_ring, priv->rx_dma);
++	if (priv->tx_ring)
++		dma_free_coherent(dev, ring_size, priv->tx_ring, priv->tx_dma);
++	priv->rx_buf = NULL;
++	priv->tx_buf = NULL;
++	priv->rx_ring = NULL;
++	priv->tx_ring = NULL;
++}
++
++static int hsan_alloc_rings(struct hsan_pie *priv)
++{
++	size_t ring_size = PIE_RING_COUNT * sizeof(struct hsan_pie_desc);
++	size_t rx_size = (PIE_RING_COUNT + priv->rx_slot0.enabled) * priv->rx_stride;
++	struct device *dev = priv->dev;
++
++	/*
++	 * A failed stop pins published memory until board reset. A devres
++	 * release on detach cannot prove that the DMA engine stopped.
++	 */
++	priv->tx_ring = dma_alloc_coherent(dev, ring_size, &priv->tx_dma, GFP_KERNEL);
++	priv->rx_ring = dma_alloc_coherent(dev, ring_size, &priv->rx_dma, GFP_KERNEL);
++	priv->tx_buf = dma_alloc_coherent(dev, PIE_RING_COUNT * PIE_BUFFER_SIZE,
++					 &priv->tx_buf_dma, GFP_KERNEL);
++	priv->rx_buf = dma_alloc_coherent(dev, rx_size, &priv->rx_buf_dma, GFP_KERNEL);
++	if (!priv->tx_ring || !priv->rx_ring || !priv->tx_buf || !priv->rx_buf) {
++		hsan_free_rings(priv);
++		return -ENOMEM;
++	}
++	return 0;
++}
++
+ static int hsan_start_rings(struct hsan_pie *priv, struct net_device *ndev)
+ {
+ 	void __iomem *pie = priv->pie;
+ 	void __iomem *tx = priv->tx_regs;
+ 	void __iomem *rx = priv->rx_regs;
+ 	unsigned int i, first, last;
+-	u32 value;
+-
+-	value = readl(tx + PIE_TX_WRITE) & PIE_RING_MASK;
+-	first = readl(tx + PIE_TX_READ) & PIE_RING_MASK;
+-	if (value != first) {
++	u32 value, rx_head;
++	int ret;
++
++	value = readl(tx + PIE_TX_WRITE) & U16_MAX;
++	first = readl(tx + PIE_TX_READ) & U16_MAX;
++	if (value != first || first >= PIE_RING_COUNT) {
+ 		netdev_err(ndev, "PIE TX ring is busy (read %u write %u)\n",
+ 			   first, value);
+ 		return -EBUSY;
+ 	}
+ 
+-	value = readl(pie + PIE_RX_CONTROL) & ~PIE_RX_ACTIVE;
+-	writel(value, pie + PIE_RX_CONTROL);
+-	readl(pie + PIE_RX_CONTROL);
+-
+-	if (!priv->initialized) {
+-		for (i = 0; i < 8; i++) {
+-			writel(1, pie + PIE_RX_MASK(i));
+-			writel(1, pie + PIE_RX_IRQ(i));
+-			writel(i == priv->rx_channel ? 1 : 3, pie + 0x3210 + 4 * i);
+-			writel(8, pie + 0x3310 + 4 * i);
+-			writel(2, pie + 0x3290 + 4 * i);
+-		}
+-		writel(125, pie + PIE_RX_TIMER);
+-		writel(0, pie + PIE_RX_TIMESTAMP);
+-		writel((readl(pie + PIE_CONFIG) & ~0x1c1) | 0x1c0,
+-		       pie + PIE_CONFIG);
+-		writel(readl(pie + PIE_TX_CONFIG) & ~BIT(22), pie + PIE_TX_CONFIG);
+-		/* Stock RX channel 1 selects format 1. */
+-		writel(priv->rx_channel ? BIT(2) : 0, pie + PIE_RX_FORMAT);
+-		writel(0, pie + PIE_RX_GRO_ENABLE);
+-
+-		priv->initialized = true;
+-	}
++	value = readl(pie + PIE_RX_CONTROL);
++	rx_head = readl(rx + PIE_RX_READ) & U16_MAX;
++	if (value == U32_MAX || value == HSAN_MMIO_UNAVAILABLE ||
++	    value & PIE_RX_ACTIVE || rx_head >= PIE_RING_COUNT)
++		return -EIO;
++
++	ret = hsan_alloc_rings(priv);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < 8; i++) {
++		writel(1, pie + PIE_RX_MASK(i));
++		writel(1, pie + PIE_RX_IRQ(i));
++		writel(i == priv->rx_channel ? 1 : 3, pie + 0x3210 + 4 * i);
++		writel(8, pie + 0x3310 + 4 * i);
++		writel(2, pie + 0x3290 + 4 * i);
++	}
++	writel(125, pie + PIE_RX_TIMER);
++	writel(0, pie + PIE_RX_TIMESTAMP);
++	writel((readl(pie + PIE_CONFIG) & ~0x1c1) | 0x1c0,
++	       pie + PIE_CONFIG);
++	writel(readl(pie + PIE_TX_CONFIG) & ~BIT(22), pie + PIE_TX_CONFIG);
++	/* Stock RX channel 1 selects format 1. */
++	writel(priv->rx_channel ? BIT(2) : 0, pie + PIE_RX_FORMAT);
++	writel(0, pie + PIE_RX_GRO_ENABLE);
+ 
+ 	memset(priv->tx_ring, 0, PIE_RING_COUNT * sizeof(*priv->tx_ring));
+-	/* Retain the selected buffer on reopen, but discard its old witness. */
++	/* Keep the selected slot on reopen and discard its old DMA witness. */
+ 	priv->rx_slot0.armed = false;
+ 	for (i = 0; i < PIE_RING_COUNT; i++)
+ 		hsan_rx_arm(priv, i);
+ 
+ 	priv->tx_head = first;
+ 	priv->tx_tail = first;
+-	priv->rx_head = readl(rx + PIE_RX_READ) & PIE_RING_MASK;
++	/* Preserve the monotonic RX completion sequence across a PIE reset. */
++	if (rx_head < priv->rx_head)
++		priv->rx_wraps++;
++	priv->rx_head = rx_head;
+ 	last = (priv->rx_head - 1) & PIE_RING_MASK;
+ 	dma_wmb();
+ 	writel(priv->tx_dma, tx + PIE_TX_RING);
+@@ -1764,7 +1833,7 @@
+ 
+ 	if (hsan_woe_bench && !smp_load_acquire(&priv->woe_fam_ready))
+ 		return -EAGAIN;
+-	if (port->number == HBMB_LAN2 && READ_ONCE(priv->woe_ft_fault))
++	if (priv->dma_fault || (port->number == HBMB_LAN2 && READ_ONCE(priv->woe_ft_fault)))
+ 		return -EIO;
+ 
+ 	writel(0, port->mac + MAC_ENABLE);
+@@ -1786,13 +1855,59 @@
+ 	return 0;
+ }
+ 
++struct hsan_rx_stop {
++	u32 producer;
++	u32 posted;
++};
++
++static bool hsan_rx_completion_drained(struct hsan_pie *priv, struct hsan_rx_stop *rx)
++{
++	rx->producer = readl(priv->rx_regs + PIE_RX_READ) & U16_MAX;
++	rx->posted = readl(priv->rx_regs + PIE_RX_WRITE);
++
++	return rx->producer < PIE_RING_COUNT &&
++	       rx->posted == (rx->producer << 16 | ((rx->producer - 1) & PIE_RING_MASK));
++}
++
++static int hsan_retire_rings(struct hsan_pie *priv, struct net_device *ndev)
++{
++	u32 rx_base, tx_base, rx_control;
++	int ret;
++
++	/*
++	 * RX completion cursors cannot account for descriptors already
++	 * prefetched by the device. Reset only the PIE block before returning
++	 * its buffers, using the same reset as at boot.
++	 */
++	ret = hsan_pie_reset(priv);
++	if (ret)
++		return ret;
++
++	rx_base = readl(priv->rx_regs + PIE_RX_RING);
++	tx_base = readl(priv->tx_regs + PIE_TX_RING);
++	rx_control = readl(priv->pie + PIE_RX_CONTROL);
++	if (rx_base || tx_base || rx_control == U32_MAX ||
++	    rx_control == HSAN_MMIO_UNAVAILABLE || rx_control & PIE_RX_ACTIVE) {
++		netdev_err(ndev, "PIE reset verification failed: RX base=%08x TX base=%08x RX ctl=%08x\n",
++			   rx_base, tx_base, rx_control);
++		return -EIO;
++	}
++
++	hsan_free_rings(priv);
++	netdev_info(ndev, "PIE DMA rings retired by verified reset: RX base=%08x TX base=%08x RX ctl=%08x\n",
++		    rx_base, tx_base, rx_control);
++	return 0;
++}
++
+ static int hsan_stop(struct net_device *ndev)
+ {
+ 	struct hsan_port *port = netdev_priv(ndev);
+ 	struct hsan_pie *priv = port->pie;
+-	void __iomem *pie = priv->pie;
+-	u32 value;
+-	int ret;
++	void __iomem *rx_ctl_reg = priv->pie + PIE_RX_CONTROL;
++	struct hsan_rx_stop rx;
++	u32 mac_enable, rx_control, tx_read = 0, tx_write;
++	int ret, tx_ret = 0, rx_ret;
++	bool last, drained;
+ 
+ 	if (hsan_woe_bench && port->number == HBMB_LAN2) {
+ 		ret = hsan_woe_ft_quiesce(ndev);
+@@ -1809,23 +1924,66 @@
+ 	spin_unlock_bh(&priv->lock);
+ 	netif_tx_disable(ndev);
+ 
+-	if (!--priv->users) {
+-		hrtimer_cancel(&priv->timer);
+-		napi_disable(&priv->napi);
+-		if (readl_poll_timeout(priv->tx_regs + PIE_TX_READ, value,
+-				       (value & PIE_RING_MASK) == priv->tx_head, 20, 20000))
+-			netdev_warn(ndev, "PIE TX ring did not drain\n");
+-		spin_lock_bh(&priv->lock);
+-		hsan_tx_complete(priv);
+-		spin_unlock_bh(&priv->lock);
+-		writel(readl(pie + PIE_RX_CONTROL) & ~PIE_RX_ACTIVE, pie + PIE_RX_CONTROL);
+-		readl(pie + PIE_RX_CONTROL);
+-	}
++	/* Allow queued TX to complete while GEMAC and PHY can still transmit. */
++	last = !--priv->users;
++	if (last)
++		tx_ret = readl_poll_timeout(priv->tx_regs + PIE_TX_READ, tx_read,
++					    (tx_read & U16_MAX) == priv->tx_head,
++					    PIE_STOP_POLL_US, PIE_STOP_TIMEOUT_US);
+ 
+ 	if (port->test_loopback)
+ 		hsan_gemac3_loopback(port, 0);
+ 	phy_stop(ndev->phydev);
+ 	writel(0, port->mac + MAC_ENABLE);
++	mac_enable = readl(port->mac + MAC_ENABLE);
++	if (!last)
++		return 0;
++
++	/* NAPI can still return RX completions after the producer is stopped. */
++	writel(1, priv->pie + PIE_RX_MASK(priv->rx_channel));
++	rx_control = readl(rx_ctl_reg);
++	if (rx_control == U32_MAX || rx_control == HSAN_MMIO_UNAVAILABLE) {
++		rx_ret = -EIO;
++	} else {
++		writel(rx_control & ~PIE_RX_ACTIVE, rx_ctl_reg);
++		rx_ret = readl_poll_timeout(rx_ctl_reg, rx_control,
++					    !(rx_control & PIE_RX_ACTIVE) &&
++					    rx_control != HSAN_MMIO_UNAVAILABLE,
++					    PIE_STOP_POLL_US, PIE_STOP_TIMEOUT_US);
++	}
++	if (!rx_ret)
++		rx_ret = read_poll_timeout(hsan_rx_completion_drained, drained, drained,
++					   PIE_STOP_POLL_US, PIE_STOP_TIMEOUT_US,
++					   true, priv, &rx);
++
++	hrtimer_cancel(&priv->timer);
++	napi_disable(&priv->napi);
++	drained = hsan_rx_completion_drained(priv, &rx);
++	rx_control = readl(rx_ctl_reg);
++	tx_read = readl(priv->tx_regs + PIE_TX_READ) & U16_MAX;
++	tx_write = readl(priv->tx_regs + PIE_TX_WRITE) & U16_MAX;
++	if (!tx_ret && tx_read == priv->tx_head) {
++		spin_lock_bh(&priv->lock);
++		hsan_tx_complete(priv);
++		spin_unlock_bh(&priv->lock);
++	}
++
++	netdev_info(ndev, "PIE DMA stop: GEMAC enable=%08x RX ctl=%08x producer=%u posted=%08x TX read=%u write=%u head=%u tail=%u\n",
++		    mac_enable, rx_control, rx.producer, rx.posted,
++		    tx_read, tx_write, priv->tx_head, priv->tx_tail);
++	ret = tx_ret ?: rx_ret;
++	if (!ret && (mac_enable || rx_control & PIE_RX_ACTIVE ||
++		     !drained || rx.producer != priv->rx_head ||
++		     tx_read != priv->tx_head || tx_write != priv->tx_head ||
++		     priv->tx_tail != priv->tx_head || READ_ONCE(priv->woe_ft_fault)))
++		ret = -EIO;
++	if (!ret)
++		ret = hsan_retire_rings(priv, ndev);
++	if (ret) {
++		priv->dma_fault = true;
++		netdev_err(ndev, "PIE DMA stop failed: %d (TX=%d RX=%d), coherent rings retained\n",
++			   ret, tx_ret, rx_ret);
++	}
+ 	return 0;
+ }
+ 
+@@ -5562,7 +5720,6 @@
+ 		{ .id = "gemac3-logic" },
+ 		{ .id = "gemac3" },
+ 	};
+-	struct reset_control *pie_reset;
+ 	struct hsan_pie *priv;
+ 	struct net_device *lan1, *lan2;
+ 	phy_interface_t mode;
+@@ -5574,6 +5731,7 @@
+ 	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
+ 	if (!priv)
+ 		return -ENOMEM;
++	priv->dev = dev;
+ 	spin_lock_init(&priv->lock);
+ 	hrtimer_setup(&priv->timer, hsan_poll_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+ 
+@@ -5647,35 +5805,20 @@
+ 	if (readl(priv->mdio + MDIO_STATUS) == HSAN_MMIO_UNAVAILABLE)
+ 		return dev_err_probe(dev, -EIO, "switch I/O window is unavailable\n");
+ 	/* Discard the 16-byte descriptors prefetched by U-Boot. */
+-	pie_reset = devm_reset_control_get_exclusive(dev, "pie");
+-	if (IS_ERR(pie_reset))
+-		return dev_err_probe(dev, PTR_ERR(pie_reset), "failed to get PIE reset\n");
+-	ret = reset_control_assert(pie_reset);
++	priv->pie_reset = devm_reset_control_get_exclusive(dev, "pie");
++	if (IS_ERR(priv->pie_reset))
++		return dev_err_probe(dev, PTR_ERR(priv->pie_reset), "failed to get PIE reset\n");
++	ret = hsan_pie_reset(priv);
+ 	if (ret)
+ 		return ret;
+-	udelay(20);
+-	ret = reset_control_deassert(pie_reset);
++
++	ret = hsan_init_switch(pdev, priv);
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = hsan_init_switch(pdev, priv);
++	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+ 	if (ret)
+ 		return ret;
+-
+-	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+-	if (ret)
+-		return ret;
+-	priv->tx_ring = dmam_alloc_coherent(dev, PIE_RING_COUNT * sizeof(*priv->tx_ring),
+-					    &priv->tx_dma, GFP_KERNEL);
+-	priv->rx_ring = dmam_alloc_coherent(dev, PIE_RING_COUNT * sizeof(*priv->rx_ring),
+-					    &priv->rx_dma, GFP_KERNEL);
+-	priv->tx_buf = dmam_alloc_coherent(dev, PIE_RING_COUNT * PIE_BUFFER_SIZE,
+-					   &priv->tx_buf_dma, GFP_KERNEL);
+-	priv->rx_buf = dmam_alloc_coherent(dev,
+-					   (PIE_RING_COUNT + priv->rx_slot0.enabled) * priv->rx_stride,
+-					   &priv->rx_buf_dma, GFP_KERNEL);
+-	if (!priv->tx_ring || !priv->rx_ring || !priv->tx_buf || !priv->rx_buf)
+-		return -ENOMEM;
+ 
+ 	ret = hsan_register_mdio(priv, dev);
+ 	if (ret)

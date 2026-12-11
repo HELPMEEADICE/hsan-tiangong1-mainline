@@ -1,0 +1,179 @@
+--- a/drivers/net/wireless/hisilicon/hsan-wifi/boot.c
++++ b/drivers/net/wireless/hisilicon/hsan-wifi/boot.c
+@@ -258,6 +258,10 @@
+ module_param_named(band0_woe_tx, tg1_band0_woe_tx, bool, 0444);
+ MODULE_PARM_DESC(band0_woe_tx, "Use WOE for Band 0 pairwise data TX (boot only)");
+ 
++static bool tg1_band0_sta_caps;
++module_param_named(band0_sta_caps, tg1_band0_sta_caps, bool, 0444);
++MODULE_PARM_DESC(band0_sta_caps, "Submit WID 2007 once for the authenticated CH6 AX211 fixture (boot only)");
++
+ struct tg1_rx_pool {
+ 	__le64 *entries;
+ 	dma_addr_t entries_dma;
+@@ -322,6 +326,9 @@
+ 	u8 woe_tk_digest[SHA256_DIGEST_SIZE];
+ 	bool protected_ip_rx;
+ 	bool sta_caps_sent;
++	u32 band0_caps_rx_generation;
++	bool band0_caps_match;
++	bool band0_caps_attempted;
+ 	unsigned long associated_at;
+ 	u8 rates[TG1_STA_RATE_LEN];
+ 	struct tg1_rx_ba *rx_ba[TG1_TX_TID_COUNT];
+@@ -3461,6 +3468,7 @@
+ {
+ 	struct tg1_wifi *wifi = context;
+ 	struct net_device *netdev = wifi->wdev.netdev;
++	struct wiphy *caps_wiphy = NULL;
+ 	const struct ethhdr *ether;
+ 	struct tg1_station *sta;
+ 	bool protected_rx = protection == HSAN_WOE_RX_RAW_CCMP;
+@@ -3482,10 +3490,22 @@
+ 			  sta->flags & BIT(NL80211_STA_FLAG_AUTHORIZED));
+ 		if (accept && protected_rx && is_unicast_ether_addr(ether->h_dest) &&
+ 		    (ether->h_proto == htons(ETH_P_IP) ||
+-		     ether->h_proto == htons(ETH_P_IPV6)))
++		     ether->h_proto == htons(ETH_P_IPV6))) {
++			bool was_protected = READ_ONCE(sta->protected_ip_rx);
++
+ 			WRITE_ONCE(sta->protected_ip_rx, true);
++			if (tg1_band0_sta_caps && sta->band0_caps_match &&
++			    protection == HSAN_WOE_RX_FERMION_ETH &&
++			    !READ_ONCE(sta->band0_caps_attempted) &&
++			    (!was_protected || sta->band0_caps_rx_generation != ptk_generation)) {
++				WRITE_ONCE(sta->band0_caps_rx_generation, ptk_generation);
++				caps_wiphy = READ_ONCE(wifi->wiphy);
++			}
++		}
+ 	}
+ 	spin_unlock_bh(&wifi->rx_sta_lock);
++	if (caps_wiphy)
++		wiphy_work_queue(caps_wiphy, &wifi->ba_work);
+ 	if (ether->h_proto == htons(ETH_P_IP))
+ 		tg1_trace_band0_ip(wifi, skb, "WOE RX", main_peer,
+ 				  accept ? 0 : -EACCES, protection);
+@@ -4203,6 +4223,46 @@
+ 	return err;
+ }
+ 
++static bool tg1_band0_caps_context(const struct tg1_wifi *wifi)
++{
++	const struct cfg80211_chan_def *chandef = &wifi->ap_chandef;
++
++	return tg1_band0_sta_caps && tg1_band0_woe_tx && tg1_is_2g(wifi) &&
++	       wifi->ap_vap && wifi->woe_selected && wifi->protected_ap && !wifi->woe_fault &&
++	       chandef->chan && chandef->chan->band == NL80211_BAND_2GHZ &&
++	       chandef->chan->hw_value == 6 && chandef->width == NL80211_CHAN_WIDTH_20;
++}
++
++static bool tg1_band0_match_sta_caps(struct tg1_wifi *wifi,
++				     const struct link_station_parameters *link,
++				     u16 peer, const u8 *mac)
++{
++	static const u8 ax211[ETH_ALEN] = { 0x70, 0x1a, 0xb8, 0xe7, 0x15, 0x3a };
++	const struct ieee80211_he_cap_elem *he = link->he_capa;
++	const u8 *mcs;
++	u16 rx_map, tx_map;
++
++	if (!tg1_band0_caps_context(wifi) || !ether_addr_equal(mac, ax211))
++		return false;
++	if (peer != tg1_first_station(wifi) || !he ||
++	    !ieee80211_he_capa_size_ok((const u8 *)he, link->he_capa_len)) {
++		dev_info(wifi->dev, "Band 0 WID 2007 peer %u skipped, unexpected peer or HE IE\n",
++			 peer);
++		return false;
++	}
++	/* Band 0 WID 2005 contains a synthetic map. Match the association IE. */
++	mcs = (const u8 *)he + sizeof(*he);
++	rx_map = get_unaligned_le16(mcs);
++	tx_map = get_unaligned_le16(mcs + 2);
++	if (rx_map != TG1_HE_MCS_2SS_0_11 || tx_map != TG1_HE_MCS_2SS_0_11) {
++		dev_info(wifi->dev, "Band 0 WID 2007 peer %u skipped, raw HE maps %04x/%04x\n",
++			 peer, rx_map, tx_map);
++		return false;
++	}
++	dev_info(wifi->dev, "Band 0 WID 2007 peer %u armed, awaiting protected WOE IP\n", peer);
++	return true;
++}
++
+ static int tg1_add_sta(struct wiphy *wiphy, struct net_device *netdev, const u8 *mac,
+ 			struct station_parameters *params)
+ {
+@@ -4268,8 +4328,11 @@
+ 			tg1_del_sta_fw(wifi, id, mac);
+ 	}
+ 	if (!err) {
++		bool caps_match = tg1_band0_match_sta_caps(wifi, link, id, mac);
++
+ 		spin_lock_bh(&wifi->rx_sta_lock);
+ 		ether_addr_copy(sta->address, mac);
++		sta->band0_caps_match = caps_match;
+ 		sta->id = id;
+ 		sta->flags = params->sta_flags_set;
+ 		sta->associated_at = jiffies;
+@@ -4470,6 +4533,46 @@
+ 		return false;
+ 	WRITE_ONCE(wifi->data_wait_id, U8_MAX);
+ 	return true;
++}
++
++static void tg1_band0_submit_sta_caps(struct tg1_wifi *wifi)
++{
++	const u32 authorized = BIT(NL80211_STA_FLAG_AUTHORIZED);
++	const u32 wme = BIT(NL80211_STA_FLAG_WME);
++	struct tg1_station *sta = &wifi->stations[0];
++	u8 caps[24] = { 0x03, 0x54, 0x00, 0x0a };
++	u32 generation;
++	int err;
++
++	lockdep_assert_held(&wifi->chip->state_lock);
++	if (!tg1_band0_caps_context(wifi) || !sta->band0_caps_match ||
++	    sta->band0_caps_attempted || sta->id != tg1_first_station(wifi))
++		return;
++	generation = READ_ONCE(sta->band0_caps_rx_generation);
++	if (!generation || !sta->pairwise_key || generation != sta->woe_ptk_generation ||
++	    !READ_ONCE(sta->protected_ip_rx) || !(sta->flags & authorized))
++		return;
++	if (!(sta->flags & wme) || (sta->flags & BIT(NL80211_STA_FLAG_MFP))) {
++		dev_info_ratelimited(wifi->dev, "Band 0 WID 2007 peer %u skipped, WMM or PMF changed\n",
++				     sta->id);
++		return;
++	}
++	if (!tg1_retire_data_tx(wifi)) {
++		dev_info_ratelimited(wifi->dev, "Band 0 WID 2007 peer %u waiting for HCC data completion\n",
++				     sta->id);
++		return;
++	}
++
++	/* An HCC timeout can still deliver the command. Try once per association. */
++	WRITE_ONCE(sta->band0_caps_attempted, true);
++	put_unaligned_le16(sta->id, caps + 16);
++	err = tg1_configure_vap(wifi, wifi->ap_id, TG1_CFG_STA_CAPS, caps, sizeof(caps));
++	if (err)
++		dev_warn(wifi->dev, "Band 0 WID 2007 submission failed for peer %u PTK %u: %d\n",
++			 sta->id, generation, err);
++	else
++		dev_info(wifi->dev, "Band 0 WID 2007 submitted for peer %u PTK %u after protected WOE IP\n",
++			 sta->id, generation);
+ }
+ 
+ static bool tg1_prepare_sta_caps(struct tg1_wifi *wifi, struct tg1_station *sta, __be16 protocol)
+@@ -4685,6 +4788,7 @@
+ 	u16 peer;
+ 
+ 	mutex_lock(&wifi->chip->state_lock);
++	tg1_band0_submit_sta_caps(wifi);
+ 	while ((skb = skb_dequeue(&wifi->ba_actions))) {
+ 		tg1_ba_handle_action(wifi, skb->data);
+ 		dev_kfree_skb(skb);
+@@ -5399,6 +5503,9 @@
+ 		    *woe_generation != sta->woe_ptk_generation))
+ 			return -ESTALE;
+ 		*woe_generation = sta->woe_ptk_generation;
++		if (tg1_band0_sta_caps && band0 &&
++		    (ether->h_proto == htons(ETH_P_IP) || ether->h_proto == htons(ETH_P_IPV6)))
++			tg1_band0_submit_sta_caps(wifi);
+ 		if (tg1_prepare_sta_caps(wifi, sta, ether->h_proto))
+ 			tg1_tx_maybe_addba(wifi, sta);
+ 		err = hsan_woe_xmit(wifi->dev, skb, user, *woe_generation, tid);

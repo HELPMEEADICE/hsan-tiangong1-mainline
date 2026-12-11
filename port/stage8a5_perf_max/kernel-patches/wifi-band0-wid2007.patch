@@ -1,0 +1,38 @@
+--- a/drivers/net/wireless/hisilicon/hsan-wifi/boot.c
++++ b/drivers/net/wireless/hisilicon/hsan-wifi/boot.c
+@@ -4508,6 +4508,24 @@
+ 	return true;
+ }
+ 
++static bool tg1_band0_sta_caps;
++module_param_named(band0_sta_caps, tg1_band0_sta_caps, bool, 0444);
++MODULE_PARM_DESC(band0_sta_caps, "Use stock WID 2007 for the captured Band 0 AX211 (boot only)");
++
++static bool tg1_band0_sta_caps_match(const struct tg1_wifi *wifi, const struct tg1_station *sta)
++{
++	/* This payload is the stock profile captured for this physical client. */
++	static const u8 ax211[ETH_ALEN] = { 0x70, 0x1a, 0xb8, 0xe7, 0x15, 0x3a };
++	const struct cfg80211_chan_def *chandef = &wifi->ap_chandef;
++
++	return tg1_band0_sta_caps && tg1_band0_he20_2ss_enabled(wifi) &&
++	       chandef->chan->band == NL80211_BAND_2GHZ && chandef->chan->hw_value == 6 &&
++	       chandef->width == NL80211_CHAN_WIDTH_20 &&
++	       (sta->flags & BIT(NL80211_STA_FLAG_WME)) &&
++	       !(sta->flags & BIT(NL80211_STA_FLAG_MFP)) &&
++	       ether_addr_equal(sta->address, ax211);
++}
++
+ static bool tg1_prepare_sta_caps(struct tg1_wifi *wifi, struct tg1_station *sta, __be16 protocol)
+ {
+ 	/* Reference single-link AX211 HE capability word. */
+@@ -4524,7 +4542,9 @@
+ 		return false;
+ 	bw = tg1_sta_bandwidth(&wifi->ap_chandef, sta->rates);
+ 	mcs = bw == 3 ? 25 : 21;
+-	if (!sta->rates[2] || wifi->ap_chandef.chan->band != NL80211_BAND_5GHZ || bw < 2 ||
++	if (!sta->rates[2] ||
++	    ((wifi->ap_chandef.chan->band != NL80211_BAND_5GHZ || bw < 2) &&
++	     !tg1_band0_sta_caps_match(wifi, sta)) ||
+ 	    get_unaligned_le16(sta->rates + mcs) != TG1_HE_MCS_2SS_0_11 ||
+ 	    get_unaligned_le16(sta->rates + mcs + 2) != TG1_HE_MCS_2SS_0_11 ||
+ 	    sta->sta_caps_sent)

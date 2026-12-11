@@ -1,0 +1,134 @@
+--- a/drivers/net/ethernet/hisilicon/hsan-pie.c
++++ b/drivers/net/ethernet/hisilicon/hsan-pie.c
+@@ -1535,7 +1535,8 @@
+ 	return 0;
+ }
+ 
+-int hsan_pie_woe_dump_cpu_queues(int (*watchdog_ready)(void *), void *context)
++static int hsan_pie_woe_dump_queues(int (*watchdog_ready)(void *), void *context,
++				    bool gemac2)
+ {
+ 	static const u8 queues[] = {
+ 		0, 33, 34, 35, 36, 37, 38, 39, 40,
+@@ -1545,6 +1546,7 @@
+ 	struct device *dev;
+ 	u32 row[HSAN_EQM_READ_WORDS];
+ 	unsigned int i, qid, occupied = 0;
++	unsigned int count = gemac2 ? 8 : ARRAY_SIZE(queues) + HSAN_EQM_WOE_QUEUE_COUNT;
+ 	int ret = -ENODEV;
+ 
+ 	if (!hsan_woe_bench)
+@@ -1563,11 +1565,14 @@
+ 	if (ret)
+ 		goto unlock;
+ 
+-	for (i = 0; i < ARRAY_SIZE(queues) + HSAN_EQM_WOE_QUEUE_COUNT; i++) {
++	for (i = 0; i < count; i++) {
+ 		u64 out, drop;
+ 
+-		qid = i < ARRAY_SIZE(queues) ? queues[i] :
+-			HSAN_EQM_WOE_FIRST_QUEUE + i - ARRAY_SIZE(queues);
++		if (gemac2)
++			qid = 8 * HBMB_LAN2 + i + 1;
++		else
++			qid = i < ARRAY_SIZE(queues) ? queues[i] :
++				HSAN_EQM_WOE_FIRST_QUEUE + i - ARRAY_SIZE(queues);
+ 		ret = hsan_eqm_read(priv->woe_eqm, HSAN_EQM_QUEUE_COUNTERS, qid, row);
+ 		if (ret) {
+ 			dev_err(dev, "WOE EQM table81 qid=%u read failed: %d\n", qid, ret);
+@@ -1579,6 +1584,9 @@
+ 		dev_info(dev, "WOE EQM table81 qid=%u out=%llu drop=%llu raw=%08x/%08x/%08x/%08x/%08x\n",
+ 			 qid, out, drop, row[0], row[1], row[2], row[3], row[4]);
+ 	}
++
++	if (gemac2)
++		goto unlock;
+ 
+ 	for (qid = 0; qid < HSAN_EQM_QUEUE_COUNT; qid++) {
+ 		u32 cells, packets;
+@@ -1605,7 +1613,18 @@
+ 	mutex_unlock(&hsan_woe_pie_lock);
+ 	return ret;
+ }
++
++int hsan_pie_woe_dump_cpu_queues(int (*watchdog_ready)(void *), void *context)
++{
++	return hsan_pie_woe_dump_queues(watchdog_ready, context, false);
++}
+ EXPORT_SYMBOL_GPL(hsan_pie_woe_dump_cpu_queues);
++
++int hsan_pie_woe_dump_gemac2_queues(int (*watchdog_ready)(void *), void *context)
++{
++	return hsan_pie_woe_dump_queues(watchdog_ready, context, true);
++}
++EXPORT_SYMBOL_GPL(hsan_pie_woe_dump_gemac2_queues);
+ 
+ static int hsan_eqm_write(void __iomem *eqm, u32 table, u32 index,
+ 			   const u32 *words, unsigned int count)
+--- a/drivers/net/wireless/hisilicon/hsan-wifi/boot.c
++++ b/drivers/net/wireless/hisilicon/hsan-wifi/boot.c
+@@ -6106,7 +6106,10 @@
+ 	} else if (sysfs_streq(buf, "woe-verify") && wifi->woe_selected) {
+ 		err = hsan_woe_verify(wifi->dev);
+ 	} else if (sysfs_streq(buf, "woe-cpu-queues") && wifi->woe_selected && wifi->host_ready) {
+-		err = hsan_woe_dump_cpu_queues(wifi->dev);
++		err = hsan_woe_dump_queues(wifi->dev, false);
++	} else if (sysfs_streq(buf, "woe-gemac2-queues") && wifi->woe_selected &&
++		   wifi->host_ready) {
++		err = hsan_woe_dump_queues(wifi->dev, true);
+ 	} else if (sysfs_streq(buf, "woe-empty") && wifi->woe_selected &&
+ 		   wifi->host_ready && !wifi->wiphy) {
+ 		err = hsan_woe_probe_empty(wifi->dev);
+--- a/drivers/net/wireless/hisilicon/hsan-wifi/woe-owner.c
++++ b/drivers/net/wireless/hisilicon/hsan-wifi/woe-owner.c
+@@ -509,13 +509,17 @@
+ 	return ret;
+ }
+ 
+-int hsan_woe_dump_cpu_queues(struct device *wlan)
++int hsan_woe_dump_queues(struct device *wlan, bool gemac2)
+ {
+ 	int ret = -ENODEV;
+ 
+ 	mutex_lock(&woe_lock);
+-	if (woe.wlan == wlan && woe.running)
+-		ret = hsan_pie_woe_dump_cpu_queues(hsan_woe_watchdog_ready, &woe);
++	if (woe.wlan == wlan && woe.running) {
++		if (gemac2)
++			ret = hsan_pie_woe_dump_gemac2_queues(hsan_woe_watchdog_ready, &woe);
++		else
++			ret = hsan_pie_woe_dump_cpu_queues(hsan_woe_watchdog_ready, &woe);
++	}
+ 	mutex_unlock(&woe_lock);
+ 	return ret;
+ }
+--- a/include/linux/hsan-woe.h
++++ b/include/linux/hsan-woe.h
+@@ -69,6 +69,7 @@
+ #if IS_REACHABLE(CONFIG_HSAN_HBMB_PIE)
+ int hsan_pie_woe_prepare(int (*watchdog_ready)(void *), void *context);
+ int hsan_pie_woe_dump_cpu_queues(int (*watchdog_ready)(void *), void *context);
++int hsan_pie_woe_dump_gemac2_queues(int (*watchdog_ready)(void *), void *context);
+ int hsan_pie_woe_xmit(struct sk_buff *skb, const struct hsan_woe_tx_peer *peer, u8 tid);
+ int hsan_pie_woe_station_add(const u8 *mac, u8 vap, u8 links, u16 user,
+ 			     int (*watchdog_ready)(void *), void *context);
+@@ -85,6 +86,10 @@
+ 	return -ENODEV;
+ }
+ static inline int hsan_pie_woe_dump_cpu_queues(int (*watchdog_ready)(void *), void *context)
++{
++	return -ENODEV;
++}
++static inline int hsan_pie_woe_dump_gemac2_queues(int (*watchdog_ready)(void *), void *context)
+ {
+ 	return -ENODEV;
+ }
+@@ -126,7 +131,7 @@
+ 
+ int hsan_woe_prepare(struct device *wlan, void __iomem *wlan_regs, u32 *wid800);
+ int hsan_woe_verify(struct device *wlan);
+-int hsan_woe_dump_cpu_queues(struct device *wlan);
++int hsan_woe_dump_queues(struct device *wlan, bool gemac2);
+ int hsan_woe_probe_empty(struct device *wlan);
+ int hsan_woe_observe_retirement(struct device *wlan);
+ int hsan_woe_pending_band1_tx(struct device *wlan, u16 *peer, u8 *tid);

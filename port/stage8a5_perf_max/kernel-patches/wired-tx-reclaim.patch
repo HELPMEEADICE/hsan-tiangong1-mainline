@@ -1,0 +1,21 @@
+--- a/drivers/net/ethernet/hisilicon/hsan-pie.c
++++ b/drivers/net/ethernet/hisilicon/hsan-pie.c
+@@ -247,2 +247,6 @@
+ 
++static bool hsan_tx_defer_reclaim;
++module_param_named(tx_defer_reclaim, hsan_tx_defer_reclaim, bool, 0400);
++MODULE_PARM_DESC(tx_defer_reclaim, "Use NAPI for routine CPU TX descriptor reclaim (boot only)");
++
+ static DEFINE_MUTEX(hsan_woe_pie_lock);
+@@ -745,2 +749,3 @@
+ 	unsigned int slot, next, len;
++	unsigned int mask = ARRAY_SIZE(priv->tx) - 1;
+ 	u8 *data;
+@@ -748,3 +753,6 @@
+ 	spin_lock(&priv->lock);
+-	hsan_tx_complete(priv);
++	/* NAPI reaps periodically. Refresh the tail before stopping a queue. */
++	if (!hsan_tx_defer_reclaim ||
++	    ((priv->tx_head - priv->tx_tail) & mask) >= mask - 1)
++		hsan_tx_complete(priv);
+ 	slot = priv->tx_head;

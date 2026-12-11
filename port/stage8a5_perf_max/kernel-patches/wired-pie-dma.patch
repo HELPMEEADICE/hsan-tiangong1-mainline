@@ -1,0 +1,345 @@
+--- a/drivers/net/ethernet/hisilicon/hsan-pie.c
++++ b/drivers/net/ethernet/hisilicon/hsan-pie.c
+@@ -19,6 +19,7 @@
+ #include <linux/in.h>
+ #include <linux/iopoll.h>
+ #include <linux/ip.h>
++#include <linux/log2.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/of.h>
+@@ -93,9 +94,12 @@
+ #define PIE_TX_TYPE		BIT(19)
+ #define PIE_TX_PORT_MAP		BIT(30)
+ #define PIE_TX_PORT_VALID	BIT(1)
+-#define PIE_RING_ORDER		7
+-#define PIE_RING_COUNT		(1U << PIE_RING_ORDER)
+-#define PIE_RING_MASK		(PIE_RING_COUNT - 1)
++#define PIE_TX_RING_ORDER	7
++#define PIE_TX_RING_COUNT	(1U << PIE_TX_RING_ORDER)
++#define PIE_TX_RING_MASK	(PIE_TX_RING_COUNT - 1)
++#define PIE_RX_RING_MIN		128
++/* Stock v300 uses order 10 for each 2 KiB RX ring. */
++#define PIE_RX_RING_MAX		1024
+ #define PIE_BUFFER_SIZE		2048
+ #define PIE_WOE_TX_HEADROOM	2
+ #define PIE_RX_PREFIX_BYTES	16
+@@ -127,7 +131,9 @@
+ #define HBMB_LAN2		10
+ #define HBMB_LAN1		11
+ #define HBMB_PORTS		2
+-#define PIE_POLL_NS		125000
++#define PIE_POLL_US_DEFAULT	125
++#define PIE_POLL_US_MIN		50
++#define PIE_POLL_US_MAX		250
+ 
+ struct hsan_pie_desc {
+ 	__le32 words[8];
+@@ -193,17 +199,21 @@
+ 	dma_addr_t rx_buf_dma;
+ 	unsigned int rx_stride;
+ 	unsigned int rx_headroom;
++	unsigned int rx_ring_slots;
++	unsigned int rx_ring_mask;
+ 	struct napi_struct napi;
+ 	struct hrtimer timer;
++	ktime_t poll_interval;
+ 	spinlock_t lock;
+ 	unsigned int tx_head;
+ 	unsigned int tx_tail;
+ 	unsigned int rx_head;
+ 	u8 rx_channel;
+ 	unsigned int users;
+-	struct hsan_tx_slot tx[PIE_RING_COUNT];
++	struct hsan_tx_slot tx[PIE_TX_RING_COUNT];
+ 	u64 tx_wraps;
+ 	u64 rx_wraps;
++	u64 rx_full_samples;
+ 	u64 woe_tx_posted;
+ 	u64 woe_tx_reclaimed;
+ 	u64 woe_rx_ethernet;
+@@ -221,6 +231,14 @@
+ 	bool woe_fam_ready;
+ 	bool woe_ft_fault;
+ };
++
++static unsigned int hsan_rx_ring_slots = PIE_RX_RING_MIN;
++module_param_named(rx_ring_slots, hsan_rx_ring_slots, uint, 0400);
++MODULE_PARM_DESC(rx_ring_slots, "CPU RX descriptor slots, power of two from 128 to 1024 (boot only)");
++
++static unsigned int hsan_poll_usecs = PIE_POLL_US_DEFAULT;
++module_param_named(poll_usecs, hsan_poll_usecs, uint, 0400);
++MODULE_PARM_DESC(poll_usecs, "CPU NAPI polling interval in microseconds, 50 to 250 (boot only)");
+ 
+ static bool hsan_woe_bench;
+ module_param_named(woe_bench, hsan_woe_bench, bool, 0400);
+@@ -566,12 +584,13 @@
+ static int hsan_rx_poll(struct hsan_pie *priv, int budget)
+ {
+ 	void __iomem *rx = priv->rx_regs;
+-	unsigned int producer = readl(rx + PIE_RX_READ) & PIE_RING_MASK;
+-	unsigned int backlog = (producer - priv->rx_head) & PIE_RING_MASK;
++	unsigned int producer = readl(rx + PIE_RX_READ) & priv->rx_ring_mask;
++	unsigned int backlog = (producer - priv->rx_head) & priv->rx_ring_mask;
+ 	int done = 0;
+ 
+ 	spin_lock(&priv->lock);
+ 	priv->rx_peak = max(priv->rx_peak, backlog);
++	priv->rx_full_samples += backlog == priv->rx_ring_mask;
+ 	spin_unlock(&priv->lock);
+ 
+ 	while (priv->rx_head != producer && done < budget) {
+@@ -647,7 +666,7 @@
+ 		}
+ 
+ consume:
+-		priv->rx_head = (slot + 1) & PIE_RING_MASK;
++		priv->rx_head = (slot + 1) & priv->rx_ring_mask;
+ 		if (!priv->rx_head)
+ 			priv->rx_wraps++;
+ 		spin_unlock(&priv->lock);
+@@ -665,7 +684,7 @@
+ /* The hardware read index advances after consuming the TX descriptor. */
+ static void hsan_tx_complete(struct hsan_pie *priv)
+ {
+-	unsigned int head = readl(priv->tx_regs + PIE_TX_READ) & PIE_RING_MASK;
++	unsigned int head = readl(priv->tx_regs + PIE_TX_READ) & PIE_TX_RING_MASK;
+ 	unsigned int i;
+ 
+ 	while (priv->tx_tail != head && priv->tx_tail != priv->tx_head) {
+@@ -683,10 +702,10 @@
+ 					    le32_to_cpu(READ_ONCE(priv->tx_ring[priv->tx_tail].words[0])),
+ 					    le32_to_cpu(READ_ONCE(priv->tx_ring[priv->tx_tail].words[1])));
+ 		}
+-		priv->tx_tail = (priv->tx_tail + 1) & PIE_RING_MASK;
+-	}
+-
+-	if (((priv->tx_head + 1) & PIE_RING_MASK) == priv->tx_tail)
++		priv->tx_tail = (priv->tx_tail + 1) & PIE_TX_RING_MASK;
++	}
++
++	if (((priv->tx_head + 1) & PIE_TX_RING_MASK) == priv->tx_tail)
+ 		return;
+ 	for (i = 0; i < ARRAY_SIZE(priv->ports); i++) {
+ 		struct hsan_port *port = priv->ports[i];
+@@ -718,7 +737,7 @@
+ 	struct hsan_pie *priv = container_of(timer, struct hsan_pie, timer);
+ 
+ 	napi_schedule(&priv->napi);
+-	hrtimer_forward_now(timer, ns_to_ktime(PIE_POLL_NS));
++	hrtimer_forward_now(timer, priv->poll_interval);
+ 	return HRTIMER_RESTART;
+ }
+ 
+@@ -729,7 +748,7 @@
+ 	priv->tx[slot] = (struct hsan_tx_slot){ .port = port, .len = len };
+ 	if (!next)
+ 		priv->tx_wraps++;
+-	priv->tx_peak = max(priv->tx_peak, (next - priv->tx_tail) & PIE_RING_MASK);
++	priv->tx_peak = max(priv->tx_peak, (next - priv->tx_tail) & PIE_TX_RING_MASK);
+ 	priv->tx_head = next;
+ 	dma_wmb();
+ 	WRITE_ONCE(priv->tx_ring[slot].words[0], control);
+@@ -748,7 +767,7 @@
+ 	spin_lock(&priv->lock);
+ 	hsan_tx_complete(priv);
+ 	slot = priv->tx_head;
+-	next = (slot + 1) & PIE_RING_MASK;
++	next = (slot + 1) & PIE_TX_RING_MASK;
+ 	if (next == priv->tx_tail) {
+ 		netif_stop_queue(ndev);
+ 		spin_unlock(&priv->lock);
+@@ -775,7 +794,7 @@
+ 	desc->words[4] = cpu_to_le32(PIE_TX_PORT_VALID);
+ 	hsan_tx_post(priv, slot, next, port, len,
+ 		     cpu_to_le32(len | PIE_DESC_OWN | PIE_TX_SOF | PIE_TX_EOF | PIE_TX_SPEC));
+-	if (((next + 1) & PIE_RING_MASK) == priv->tx_tail)
++	if (((next + 1) & PIE_TX_RING_MASK) == priv->tx_tail)
+ 		netif_stop_queue(ndev);
+ 	spin_unlock(&priv->lock);
+ 	dev_consume_skb_any(skb);
+@@ -817,7 +836,7 @@
+ 	}
+ 	hsan_tx_complete(priv);
+ 	slot = priv->tx_head;
+-	next = (slot + 1) & PIE_RING_MASK;
++	next = (slot + 1) & PIE_TX_RING_MASK;
+ 	if (next == priv->tx_tail) {
+ 		ret = -EAGAIN;
+ 		goto unlock_ring;
+@@ -1025,12 +1044,12 @@
+ 			ret = -ENETDOWN;
+ 			goto unlock;
+ 		}
+-		producer = readl(priv->rx_regs + PIE_RX_READ) & PIE_RING_MASK;
++		producer = readl(priv->rx_regs + PIE_RX_READ) & priv->rx_ring_mask;
+ 		posted = readl(priv->rx_regs + PIE_RX_WRITE);
+ 		/* NAPI writes this consumer only after handling and rearming a slot. */
+-		if (((posted >> 16) & PIE_RING_MASK) == producer &&
+-		    (posted & PIE_RING_MASK) == ((producer - 1) & PIE_RING_MASK) &&
+-		    (readl(priv->rx_regs + PIE_RX_READ) & PIE_RING_MASK) == producer) {
++		if (((posted >> 16) & priv->rx_ring_mask) == producer &&
++		    (posted & priv->rx_ring_mask) == ((producer - 1) & priv->rx_ring_mask) &&
++		    (readl(priv->rx_regs + PIE_RX_READ) & priv->rx_ring_mask) == producer) {
+ 			if (last == producer) {
+ 				netdev_info(priv->ports[0]->ndev, "WOE PIE RX drained at slot %u\n", producer);
+ 				goto unlock;
+@@ -1072,9 +1091,9 @@
+ 	if (tx) {
+ 		target = priv->woe_tx_posted;
+ 	} else {
+-		head = priv->rx_wraps * PIE_RING_COUNT + priv->rx_head;
+-		producer = readl(priv->rx_regs + PIE_RX_READ) & PIE_RING_MASK;
+-		target = head + ((producer - priv->rx_head) & PIE_RING_MASK);
++		head = priv->rx_wraps * priv->rx_ring_slots + priv->rx_head;
++		producer = readl(priv->rx_regs + PIE_RX_READ) & priv->rx_ring_mask;
++		target = head + ((producer - priv->rx_head) & priv->rx_ring_mask);
+ 	}
+ 	spin_unlock_bh(&priv->lock);
+ 	for (retries = 0; retries < 100; retries++) {
+@@ -1083,7 +1102,7 @@
+ 			hsan_tx_complete(priv);
+ 			retired = priv->woe_tx_reclaimed;
+ 		} else {
+-			retired = priv->rx_wraps * PIE_RING_COUNT + priv->rx_head;
++			retired = priv->rx_wraps * priv->rx_ring_slots + priv->rx_head;
+ 		}
+ 		spin_unlock_bh(&priv->lock);
+ 		if (retired >= target)
+@@ -1162,11 +1181,13 @@
+ 	void __iomem *pie = priv->pie;
+ 	void __iomem *tx = priv->tx_regs;
+ 	void __iomem *rx = priv->rx_regs;
++	unsigned int rx_order = ilog2(priv->rx_ring_slots);
+ 	unsigned int i, first, last;
++	u32 rx_depth;
+ 	u32 value;
+ 
+-	value = readl(tx + PIE_TX_WRITE) & PIE_RING_MASK;
+-	first = readl(tx + PIE_TX_READ) & PIE_RING_MASK;
++	value = readl(tx + PIE_TX_WRITE) & PIE_TX_RING_MASK;
++	first = readl(tx + PIE_TX_READ) & PIE_TX_RING_MASK;
+ 	if (value != first) {
+ 		netdev_err(ndev, "PIE TX ring is busy (read %u write %u)\n",
+ 			   first, value);
+@@ -1197,20 +1218,26 @@
+ 		priv->initialized = true;
+ 	}
+ 
+-	memset(priv->tx_ring, 0, PIE_RING_COUNT * sizeof(*priv->tx_ring));
+-	for (i = 0; i < PIE_RING_COUNT; i++)
++	memset(priv->tx_ring, 0, PIE_TX_RING_COUNT * sizeof(*priv->tx_ring));
++	for (i = 0; i < priv->rx_ring_slots; i++)
+ 		hsan_rx_arm(priv, i);
+ 
+ 	priv->tx_head = first;
+ 	priv->tx_tail = first;
+-	priv->rx_head = readl(rx + PIE_RX_READ) & PIE_RING_MASK;
+-	last = (priv->rx_head - 1) & PIE_RING_MASK;
++	priv->rx_head = readl(rx + PIE_RX_READ) & priv->rx_ring_mask;
++	last = (priv->rx_head - 1) & priv->rx_ring_mask;
+ 	dma_wmb();
+ 	writel(priv->tx_dma, tx + PIE_TX_RING);
+-	writel(PIE_RING_ORDER, tx + PIE_TX_DEPTH);
++	writel(PIE_TX_RING_ORDER, tx + PIE_TX_DEPTH);
+ 	writel(first, tx + PIE_TX_WRITE);
+ 	writel(priv->rx_dma, rx + PIE_RX_RING);
+-	writel(PIE_RING_ORDER, rx + PIE_RX_DEPTH);
++	writel(rx_order, rx + PIE_RX_DEPTH);
++	rx_depth = readl(rx + PIE_RX_DEPTH);
++	if (rx_depth != rx_order) {
++		netdev_err(ndev, "PIE RX depth readback %08x disagrees with order %u\n",
++			   rx_depth, rx_order);
++		return -EIO;
++	}
+ 	writel(PIE_BUFFER_SIZE >> 7, rx + PIE_RX_SIZE);
+ 	writel((priv->rx_head << 16) | last, rx + PIE_RX_WRITE);
+ 	if (hsan_woe_bench && (hsan_woe_rx_full || priv->rx_channel)) {
+@@ -1224,11 +1251,12 @@
+ 		netdev_info(ndev, "WOE PIE address-only RX post probe active\n");
+ 	writel(value | PIE_RX_ACTIVE, pie + PIE_RX_CONTROL);
+ 
+-	netdev_info(ndev, "PIE: %u slots, %zu-byte desc, TX %pad RX %pad, indices %u/%u\n",
+-		    PIE_RING_COUNT, sizeof(*priv->tx_ring), &priv->tx_dma,
+-		    &priv->rx_dma, first, priv->rx_head);
++	netdev_info(ndev,
++		    "PIE: %u TX slots, %u RX slots, %zu-byte desc, TX %pad RX %pad, indices %u/%u\n",
++		    PIE_TX_RING_COUNT, priv->rx_ring_slots, sizeof(*priv->tx_ring),
++		    &priv->tx_dma, &priv->rx_dma, first, priv->rx_head);
+ 	napi_enable(&priv->napi);
+-	hrtimer_start(&priv->timer, ns_to_ktime(PIE_POLL_NS), HRTIMER_MODE_REL);
++	hrtimer_start(&priv->timer, priv->poll_interval, HRTIMER_MODE_REL);
+ 	return 0;
+ }
+ 
+@@ -1289,7 +1317,7 @@
+ 		hrtimer_cancel(&priv->timer);
+ 		napi_disable(&priv->napi);
+ 		if (readl_poll_timeout(priv->tx_regs + PIE_TX_READ, value,
+-				       (value & PIE_RING_MASK) == priv->tx_head, 20, 20000))
++				       (value & PIE_TX_RING_MASK) == priv->tx_head, 20, 20000))
+ 			netdev_warn(ndev, "PIE TX ring did not drain\n");
+ 		spin_lock_bh(&priv->lock);
+ 		hsan_tx_complete(priv);
+@@ -1346,6 +1374,8 @@
+ 	"woe_tx_posted", "woe_tx_reclaimed",
+ 	"woe_rx_ethernet", "woe_rx_raw", "woe_rx_dropped",
+ 	"pie_rx_consumer", "pie_rx_producer", "pie_rx_doorbell",
++	"pie_rx_ring_slots", "pie_rx_ring_full_samples", "pie_rx_ring_depth_reg",
++	"pie_poll_usecs",
+ };
+ 
+ static int hsan_get_sset_count(struct net_device *ndev, int set)
+@@ -1388,8 +1418,12 @@
+ 	*data++ = priv->woe_rx_raw;
+ 	*data++ = priv->woe_rx_dropped;
+ 	*data++ = priv->rx_head;
+-	*data++ = readl(priv->rx_regs + PIE_RX_READ) & PIE_RING_MASK;
++	*data++ = readl(priv->rx_regs + PIE_RX_READ) & priv->rx_ring_mask;
+ 	*data++ = readl(priv->rx_regs + PIE_RX_WRITE);
++	*data++ = priv->rx_ring_slots;
++	*data++ = priv->rx_full_samples;
++	*data++ = readl(priv->rx_regs + PIE_RX_DEPTH);
++	*data++ = ktime_to_us(priv->poll_interval);
+ 	spin_unlock_bh(&priv->lock);
+ 
+ 	for (i = 0; i < ARRAY_SIZE(hsan_mac_counters); i++)
+@@ -4998,9 +5032,20 @@
+ 	bool dual;
+ 	int ret;
+ 
++	if (hsan_rx_ring_slots < PIE_RX_RING_MIN || hsan_rx_ring_slots > PIE_RX_RING_MAX ||
++	    !is_power_of_2(hsan_rx_ring_slots))
++		return dev_err_probe(dev, -EINVAL, "unsupported PIE RX ring size %u\n",
++				     hsan_rx_ring_slots);
++	if (hsan_poll_usecs < PIE_POLL_US_MIN || hsan_poll_usecs > PIE_POLL_US_MAX)
++		return dev_err_probe(dev, -EINVAL, "unsupported PIE polling interval %u us\n",
++				     hsan_poll_usecs);
++
+ 	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
+ 	if (!priv)
+ 		return -ENOMEM;
++	priv->rx_ring_slots = hsan_rx_ring_slots;
++	priv->rx_ring_mask = priv->rx_ring_slots - 1;
++	priv->poll_interval = ns_to_ktime((u64)hsan_poll_usecs * NSEC_PER_USEC);
+ 	spin_lock_init(&priv->lock);
+ 	hrtimer_setup(&priv->timer, hsan_poll_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+ 
+@@ -5085,13 +5130,13 @@
+ 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+ 	if (ret)
+ 		return ret;
+-	priv->tx_ring = dmam_alloc_coherent(dev, PIE_RING_COUNT * sizeof(*priv->tx_ring),
++	priv->tx_ring = dmam_alloc_coherent(dev, PIE_TX_RING_COUNT * sizeof(*priv->tx_ring),
+ 					    &priv->tx_dma, GFP_KERNEL);
+-	priv->rx_ring = dmam_alloc_coherent(dev, PIE_RING_COUNT * sizeof(*priv->rx_ring),
++	priv->rx_ring = dmam_alloc_coherent(dev, priv->rx_ring_slots * sizeof(*priv->rx_ring),
+ 					    &priv->rx_dma, GFP_KERNEL);
+-	priv->tx_buf = dmam_alloc_coherent(dev, PIE_RING_COUNT * PIE_BUFFER_SIZE,
++	priv->tx_buf = dmam_alloc_coherent(dev, PIE_TX_RING_COUNT * PIE_BUFFER_SIZE,
+ 					   &priv->tx_buf_dma, GFP_KERNEL);
+-	priv->rx_buf = dmam_alloc_coherent(dev, PIE_RING_COUNT * priv->rx_stride,
++	priv->rx_buf = dmam_alloc_coherent(dev, priv->rx_ring_slots * priv->rx_stride,
+ 					   &priv->rx_buf_dma, GFP_KERNEL);
+ 	if (!priv->tx_ring || !priv->rx_ring || !priv->tx_buf || !priv->rx_buf)
+ 		return -ENOMEM;

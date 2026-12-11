@@ -1,0 +1,38 @@
+--- a/drivers/net/ethernet/hisilicon/hsan-pie.c
++++ b/drivers/net/ethernet/hisilicon/hsan-pie.c
+@@ -113,6 +113,7 @@
+ #define PIE_RX_SLOT0_FLIPS	64
+ #define PIE_RX_SKB_ALIGN_PAD	16
+ #define PIE_RX_REFILL_BATCH	4
++#define PIE_RX_REFILL_BATCH_LARGE	8
+ #define PIE_RX_SOURCE_PORT	GENMASK(15, 11)
+ #define PIE_RX_REASON		GENMASK(6, 0)
+ #define PIE_RX_WOE_FULL_BUFFER	BIT(8)
+@@ -270,6 +271,9 @@
+ static bool hsan_rx_batch_doorbell;
+ module_param_named(rx_batch_doorbell, hsan_rx_batch_doorbell, bool, 0400);
+ MODULE_PARM_DESC(rx_batch_doorbell, "Batch wired RX descriptor refill notifications (boot only)");
++static bool hsan_rx_refill_batch8;
++module_param_named(rx_refill_batch8, hsan_rx_refill_batch8, bool, 0644);
++MODULE_PARM_DESC(rx_refill_batch8, "Use eight rather than four RX descriptors per refill notification");
+ 
+ static bool hsan_rx_copy_unroll64;
+ module_param_named(rx_copy_unroll64, hsan_rx_copy_unroll64, bool, 0400);
+@@ -844,6 +848,8 @@
+ 	void __iomem *rx = priv->rx_regs;
+ 	unsigned int producer = readl(rx + PIE_RX_READ) & PIE_RING_MASK;
+ 	unsigned int backlog = (producer - priv->rx_head) & PIE_RING_MASK;
++	unsigned int refill_batch = READ_ONCE(hsan_rx_refill_batch8) ?
++				    PIE_RX_REFILL_BATCH_LARGE : PIE_RX_REFILL_BATCH;
+ 	int done = 0;
+ 	unsigned int pending = 0, last = 0, doorbells = 0;
+ 	bool try_aligned = hsan_rx_copy_unroll64_enabled(priv);
+@@ -968,7 +974,7 @@
+ 		last = slot;
+ 		pending++;
+ 		if (!hsan_rx_batch_doorbell || woe_source || bad_desc || !port ||
+-		    pending >= PIE_RX_REFILL_BATCH ||
++		    pending >= refill_batch ||
+ 		    priv->rx_head == producer || done + 1 == budget) {
+ 			hsan_rx_publish_refill(priv, last);
+ 			doorbells++;

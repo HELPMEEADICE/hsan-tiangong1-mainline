@@ -1,0 +1,37 @@
+--- a/drivers/net/wireless/hisilicon/hsan-wifi/boot.c
++++ b/drivers/net/wireless/hisilicon/hsan-wifi/boot.c
+@@ -4678,6 +4678,10 @@
+ 	mutex_unlock(&wifi->chip->state_lock);
+ }
+ 
++static bool tg1_band0_rate_sample;
++module_param_named(band0_rate_sample, tg1_band0_rate_sample, bool, 0444);
++MODULE_PARM_DESC(band0_rate_sample, "Sample WCPU rate cache on CH6 HE20 station queries");
++
+ static void tg1_log_sta_rate_sample(struct tg1_wifi *wifi, const struct tg1_station *sta)
+ {
+ 	u8 query[TG1_STA_RATE_SAMPLE_LEN] = {};
+@@ -4700,6 +4704,9 @@
+ 				     "WID 489 peer %u rate cache: TX %u RX %u kb/s, TX MCS raw %#x RX MCS raw %#x\n",
+ 				     sta->id, wifi->sta_rate_kbps[0], wifi->sta_rate_kbps[1],
+ 				     wifi->sta_rate_mcs[0], wifi->sta_rate_mcs[1]);
++	else if (tg1_is_2g(wifi))
++		dev_info_ratelimited(wifi->dev, "WID 489 peer %u no rate sample on VAP %u: %d\n",
++				     sta->id, wifi->ap_id, err ?: -ETIMEDOUT);
+ 	mutex_unlock(&wifi->chip->state_lock);
+ }
+ 
+@@ -4716,8 +4723,11 @@
+ 			       BIT(NL80211_STA_FLAG_AUTHENTICATED) | BIT(NL80211_STA_FLAG_ASSOCIATED);
+ 	info->sta_flags.set = sta->flags & info->sta_flags.mask;
+ 	info->filled = BIT_ULL(NL80211_STA_INFO_CONNECTED_TIME) | BIT_ULL(NL80211_STA_INFO_STA_FLAGS);
+-	if (wifi->ap_chandef.width == NL80211_CHAN_WIDTH_160 &&
+-	    sta->flags & BIT(NL80211_STA_FLAG_AUTHORIZED))
++	if ((sta->flags & BIT(NL80211_STA_FLAG_AUTHORIZED)) &&
++	    (wifi->ap_chandef.width == NL80211_CHAN_WIDTH_160 ||
++	     (tg1_band0_rate_sample && tg1_is_2g(wifi) && wifi->ap_vap && sta->rates[2] &&
++	      wifi->ap_chandef.width == NL80211_CHAN_WIDTH_20 &&
++	      wifi->ap_chandef.chan && wifi->ap_chandef.chan->hw_value == 6)))
+ 		tg1_log_sta_rate_sample(wifi, sta);
+ 	return 0;
+ }

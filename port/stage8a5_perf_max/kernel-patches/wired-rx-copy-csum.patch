@@ -1,0 +1,114 @@
+--- a/drivers/net/ethernet/hisilicon/hsan-pie.c
++++ b/drivers/net/ethernet/hisilicon/hsan-pie.c
+@@ -40,4 +40,6 @@
+ #include <net/ip.h>
+ #include <net/tcp.h>
++
++#include <net/checksum.h>
+ 
+ #include "hsan-woe-fam.h"
+@@ -158,4 +160,5 @@
+ 	u32 number;
+ 	bool running;
++	u64 rx_copy_csum;
+ 	u32 test_loopback;
+ 	u32 test_saved_loopback;
+@@ -270,4 +273,8 @@
+ MODULE_PARM_DESC(tx_sg_skb, "Accept paged CPU TX skbs into the coherent copy (boot only)");
+ 
++static bool hsan_rx_copy_csum;
++module_param_named(rx_copy_csum, hsan_rx_copy_csum, bool, 0400);
++MODULE_PARM_DESC(rx_copy_csum, "Calculate CPU RX IPv4 checksums while copying (boot only)");
++
+ static DEFINE_MUTEX(hsan_woe_pie_lock);
+ static struct platform_device *hsan_woe_pie;
+@@ -588,4 +595,52 @@
+ }
+ 
++static bool hsan_rx_copy_ipv4_csum(struct sk_buff *skb, const u8 *payload,
++				  unsigned int dma_len, __wsum *sum)
++{
++	const unsigned int inline_ip = PIE_RX_PREFIX_BYTES - ETH_HLEN;
++	const unsigned int ip_len = dma_len + inline_ip;
++	const unsigned int transport_len = ip_len - sizeof(struct iphdr);
++	const u8 *ip_prefix = skb->data + ETH_HLEN;
++	const u8 *transport = payload + sizeof(struct iphdr) - inline_ip;
++	__wsum tail;
++
++	/* This format places the first two IPv4 bytes in the descriptor. */
++	static_assert(PIE_RX_PREFIX_BYTES == ETH_HLEN + 2);
++	if (ip_len < sizeof(struct iphdr) + sizeof(struct udphdr) ||
++	    ip_len > ETH_DATA_LEN ||
++	    get_unaligned_be16(skb->data + offsetof(struct ethhdr, h_proto)) != ETH_P_IP ||
++	    ip_prefix[0] != 0x45 ||
++	    get_unaligned_be16(payload + offsetof(struct iphdr, tot_len) - inline_ip) != ip_len ||
++	    (get_unaligned_be16(payload + offsetof(struct iphdr, frag_off) - inline_ip) &
++	     (IP_MF | IP_OFFSET)))
++		return false;
++
++	switch (payload[offsetof(struct iphdr, protocol) - inline_ip]) {
++	case IPPROTO_TCP: {
++		unsigned int header_len;
++
++		if (transport_len < sizeof(struct tcphdr))
++			return false;
++		/* The high nibble of TCP byte 12 is the header length in words. */
++		header_len = (transport[12] >> 4) * 4;
++		if (header_len < sizeof(struct tcphdr) || header_len > transport_len)
++			return false;
++		break;
++	}
++	case IPPROTO_UDP:
++		if (get_unaligned_be16(transport + offsetof(struct udphdr, len)) != transport_len ||
++		    !get_unaligned_be16(transport + offsetof(struct udphdr, check)))
++			return false;
++		break;
++	default:
++		return false;
++	}
++
++	/* CHECKSUM_COMPLETE covers skb->data after eth_type_trans() pulls L2. */
++	tail = csum_partial_copy_nocheck(payload, skb_put(skb, dma_len), dma_len);
++	*sum = csum_add(csum_partial(ip_prefix, inline_ip, 0), tail);
++	return true;
++}
++
+ static int hsan_rx_poll(struct hsan_pie *priv, int budget)
+ {
+@@ -655,9 +710,23 @@
+ 				skb = napi_alloc_skb(&priv->napi, length);
+ 			if (skb) {
++				const u8 *payload = priv->rx_buf + hsan_rx_offset(priv, slot);
++				__wsum csum;
++				bool complete;
++
+ 				skb->dev = port->ndev;
+ 				if (inline_prefix)
+ 					hsan_rx_prefix(skb, desc);
+-				skb_put_data(skb, priv->rx_buf + hsan_rx_offset(priv, slot), dma_len);
++				complete = hsan_rx_copy_csum && inline_prefix &&
++					   FIELD_GET(PIE_RX_REASON, word2) != HSAN_WOE_RX_REASON_RAW &&
++					   hsan_rx_copy_ipv4_csum(skb, payload, dma_len, &csum);
++				if (!complete)
++					skb_put_data(skb, payload, dma_len);
+ 				skb->protocol = eth_type_trans(skb, port->ndev);
++				if (complete && skb->protocol == htons(ETH_P_IP)) {
++					skb->csum = csum;
++					skb->ip_summed = CHECKSUM_COMPLETE;
++					skb->csum_complete_sw = 1;
++					port->rx_copy_csum++;
++				}
+ 				port->stats.rx_packets++;
+ 				port->stats.rx_bytes += length;
+@@ -1523,4 +1592,5 @@
+ 	"pie_tx_ipv4_tcp_csum", "pie_tx_ipv4_udp_csum",
+ 	"pie_rx_consumer", "pie_rx_producer", "pie_rx_doorbell",
++	"pie_rx_copy_csum",
+ 	"pie_tx_paged_skb_posted",
+ };
+@@ -1570,4 +1640,5 @@
+ 	*data++ = readl(priv->rx_regs + PIE_RX_READ) & PIE_RING_MASK;
+ 	*data++ = readl(priv->rx_regs + PIE_RX_WRITE);
++	*data++ = port->rx_copy_csum;
+ 	*data++ = port->tx_paged_skb_posted;
+ 	spin_unlock_bh(&priv->lock);

@@ -1,0 +1,11 @@
+--- a/usr/share/hostap/hostapd.uc
++++ b/usr/share/hostap/hostapd.uc
+@@ -87,7 +87,7 @@ function iface_gen_config(config, start_disabled)
+ 		if (bss.mld_ap)
+ 			bssid += "\nmld_addr=" + bss.mld_bssid;
+ 		// The fixed HSAN AP netdevice rejects requests to set its address.
+-		let fixed_addr = hsan && !i && bss.ifname == "wlan0" && !bss.mld_ap;
++		let fixed_addr = hsan && !i && (bss.ifname == "wlan0" || bss.ifname == "wlan1") && !bss.mld_ap;
+ 		str += `
+ ${type}=${bss.ifname}
+ ${fixed_addr ? "" : `bssid=${bssid}`}

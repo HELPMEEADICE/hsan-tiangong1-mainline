@@ -1,0 +1,351 @@
+--- a/drivers/net/ethernet/hisilicon/hsan-pie.c
++++ b/drivers/net/ethernet/hisilicon/hsan-pie.c
+@@ -17,8 +17,10 @@
+ #include <linux/io-64-nonatomic-lo-hi.h>
+ #include <linux/if_vlan.h>
+ #include <linux/in.h>
++#include <linux/interrupt.h>
+ #include <linux/iopoll.h>
+ #include <linux/ip.h>
++#include <linux/irq.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/of.h>
+@@ -129,6 +131,10 @@
+ #define HBMB_LAN1		11
+ #define HBMB_PORTS		2
+ #define PIE_POLL_NS		125000
++#define PIE_RX_IRQ_BIT		BIT(0)
++#define PIE_RX_IRQ_HWIRQ	90
++#define PIE_RX_IRQ_PEER		7
++#define PIE_RX_IRQ_MAX_STALL	8
+ 
+ struct hsan_pie_desc {
+ 	__le32 words[8];
+@@ -197,6 +203,20 @@
+ 	struct napi_struct napi;
+ 	struct hrtimer timer;
+ 	spinlock_t lock;
++	spinlock_t rx_irq_lock;
++	int rx_irq;
++	bool rx_irq_running;
++	bool rx_irq_masked;
++	bool rx_irq_failed;
++	u8 rx_irq_stalls;
++	unsigned int rx_irq_epoch;
++	unsigned int rx_irq_last_producer;
++	u64 rx_irq_events;
++	u64 rx_irq_acks;
++	u64 rx_irq_napi_wakes;
++	u64 rx_irq_timer_wakes;
++	u64 rx_irq_unexpected;
++	u64 rx_irq_fallbacks;
+ 	unsigned int tx_head;
+ 	unsigned int tx_tail;
+ 	unsigned int rx_head;
+@@ -222,6 +242,10 @@
+ 	bool woe_fam_ready;
+ 	bool woe_ft_fault;
+ };
++
++static bool hsan_rx_irq;
++module_param_named(rx_irq, hsan_rx_irq, bool, 0400);
++MODULE_PARM_DESC(rx_irq, "Use the PIE channel-0 RX IRQ with the existing polling fallback");
+ 
+ static bool hsan_woe_bench;
+ module_param_named(woe_bench, hsan_woe_bench, bool, 0400);
+@@ -697,6 +721,84 @@
+ 	}
+ }
+ 
++/* The stock level IRQ joins channels 0 and 7. Channel 7 stays masked. */
++static bool hsan_rx_irq_mask(struct hsan_pie *priv, bool masked)
++{
++	writel(masked ? PIE_RX_IRQ_BIT : 0, priv->pie + PIE_RX_MASK(0));
++	priv->rx_irq_masked = !!(readl(priv->pie + PIE_RX_MASK(0)) & PIE_RX_IRQ_BIT);
++	return priv->rx_irq_masked == masked;
++}
++
++static void hsan_rx_irq_ack(struct hsan_pie *priv)
++{
++	writel(PIE_RX_IRQ_BIT, priv->pie + PIE_RX_IRQ(0));
++	readl(priv->pie + PIE_RX_IRQ(0));
++}
++
++static void hsan_rx_irq_fallback(struct hsan_pie *priv)
++{
++	lockdep_assert_held(&priv->rx_irq_lock);
++	WRITE_ONCE(priv->rx_irq_running, false);
++	priv->rx_irq_failed = true;
++	priv->rx_irq_fallbacks++;
++	hsan_rx_irq_mask(priv, true);
++	disable_irq_nosync(priv->rx_irq);
++}
++
++static irqreturn_t hsan_rx_interrupt(int irq, void *data)
++{
++	struct hsan_pie *priv = data;
++	unsigned int producer;
++	unsigned long flags;
++
++	spin_lock_irqsave(&priv->rx_irq_lock, flags);
++	if (!priv->rx_irq_running)
++		goto out;
++
++	priv->rx_irq_events++;
++	if (!(readl(priv->pie + PIE_RX_IRQ(0)) & PIE_RX_IRQ_BIT)) {
++		priv->rx_irq_unexpected++;
++		if (++priv->rx_irq_stalls >= PIE_RX_IRQ_MAX_STALL)
++			hsan_rx_irq_fallback(priv);
++		goto out;
++	}
++
++	/* A timer may already own NAPI. Quiesce the level IRQ in either case. */
++	if (!hsan_rx_irq_mask(priv, true)) {
++		hsan_rx_irq_fallback(priv);
++		goto out;
++	}
++	hsan_rx_irq_ack(priv);
++	priv->rx_irq_acks++;
++	producer = readl(priv->rx_regs + PIE_RX_READ) & PIE_RING_MASK;
++	if (producer != priv->rx_irq_last_producer) {
++		priv->rx_irq_last_producer = producer;
++		priv->rx_irq_stalls = 0;
++	} else if (++priv->rx_irq_stalls >= PIE_RX_IRQ_MAX_STALL) {
++		hsan_rx_irq_fallback(priv);
++		goto out;
++	}
++	if (napi_schedule_prep(&priv->napi)) {
++		priv->rx_irq_napi_wakes++;
++		__napi_schedule_irqoff(&priv->napi);
++	}
++
++out:
++	spin_unlock_irqrestore(&priv->rx_irq_lock, flags);
++	return IRQ_HANDLED;
++}
++
++static void hsan_rx_irq_rearm(struct hsan_pie *priv, unsigned int epoch)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&priv->rx_irq_lock, flags);
++	if (priv->rx_irq_running && priv->rx_irq_epoch == epoch && priv->rx_irq_masked &&
++	    !napi_is_scheduled(&priv->napi) && !hsan_rx_irq_mask(priv, false))
++		hsan_rx_irq_fallback(priv);
++	spin_unlock_irqrestore(&priv->rx_irq_lock, flags);
++}
++
+ static int hsan_poll(struct napi_struct *napi, int budget)
+ {
+ 	struct hsan_pie *priv = container_of(napi, struct hsan_pie, napi);
+@@ -709,8 +811,19 @@
+ 		return 0;
+ 
+ 	done = hsan_rx_poll(priv, budget);
+-	if (done < budget)
+-		napi_complete_done(napi, done);
++	if (done < budget) {
++		if (unlikely(READ_ONCE(priv->rx_irq_running))) {
++			unsigned int epoch = READ_ONCE(priv->rx_irq_epoch);
++
++			/* netif_napi_del() waits for this section after ownership releases. */
++			rcu_read_lock();
++			if (napi_complete_done(napi, done))
++				hsan_rx_irq_rearm(priv, epoch);
++			rcu_read_unlock();
++		} else {
++			napi_complete_done(napi, done);
++		}
++	}
+ 	return done;
+ }
+ 
+@@ -718,7 +831,18 @@
+ {
+ 	struct hsan_pie *priv = container_of(timer, struct hsan_pie, timer);
+ 
+-	napi_schedule(&priv->napi);
++	if (unlikely(READ_ONCE(priv->rx_irq_running))) {
++		unsigned long flags;
++
++		spin_lock_irqsave(&priv->rx_irq_lock, flags);
++		if (napi_schedule_prep(&priv->napi)) {
++			priv->rx_irq_timer_wakes++;
++			__napi_schedule_irqoff(&priv->napi);
++		}
++		spin_unlock_irqrestore(&priv->rx_irq_lock, flags);
++	} else {
++		napi_schedule(&priv->napi);
++	}
+ 	hrtimer_forward_now(timer, ns_to_ktime(PIE_POLL_NS));
+ 	return HRTIMER_RESTART;
+ }
+@@ -1198,6 +1322,60 @@
+ 	hrtimer_start(&priv->timer, interval, HRTIMER_MODE_REL);
+ }
+ 
++static void hsan_rx_irq_start(struct hsan_pie *priv, struct net_device *ndev)
++{
++	unsigned long flags;
++
++	if (priv->rx_irq <= 0)
++		return;
++
++	spin_lock_irqsave(&priv->rx_irq_lock, flags);
++	if (priv->rx_irq_failed) {
++		spin_unlock_irqrestore(&priv->rx_irq_lock, flags);
++		return;
++	}
++	if (!(readl(priv->pie + PIE_RX_MASK(PIE_RX_IRQ_PEER)) & PIE_RX_IRQ_BIT) ||
++	    !hsan_rx_irq_mask(priv, true)) {
++		priv->rx_irq_failed = true;
++		priv->rx_irq_fallbacks++;
++		spin_unlock_irqrestore(&priv->rx_irq_lock, flags);
++		netdev_warn(ndev, "PIE RX IRQ mask check failed; using timer polling\n");
++		return;
++	}
++	hsan_rx_irq_ack(priv);
++	WRITE_ONCE(priv->rx_irq_epoch, priv->rx_irq_epoch + 1);
++	priv->rx_irq_last_producer = READ_ONCE(priv->rx_head);
++	priv->rx_irq_stalls = 0;
++	WRITE_ONCE(priv->rx_irq_running, true);
++	spin_unlock_irqrestore(&priv->rx_irq_lock, flags);
++
++	/* GIC normally masks lazily. A stuck device line needs an immediate mask. */
++	irq_set_status_flags(priv->rx_irq, IRQ_DISABLE_UNLAZY);
++	enable_irq(priv->rx_irq);
++	hsan_rx_irq_rearm(priv, READ_ONCE(priv->rx_irq_epoch));
++}
++
++static void hsan_rx_irq_stop(struct hsan_pie *priv)
++{
++	unsigned long flags;
++
++	if (priv->rx_irq <= 0)
++		return;
++
++	spin_lock_irqsave(&priv->rx_irq_lock, flags);
++	if (priv->rx_irq_running) {
++		WRITE_ONCE(priv->rx_irq_running, false);
++		if (!hsan_rx_irq_mask(priv, true)) {
++			priv->rx_irq_failed = true;
++			priv->rx_irq_fallbacks++;
++		}
++		disable_irq_nosync(priv->rx_irq);
++	}
++	spin_unlock_irqrestore(&priv->rx_irq_lock, flags);
++	synchronize_irq(priv->rx_irq);
++	irq_clear_status_flags(priv->rx_irq, IRQ_DISABLE_UNLAZY);
++}
++
+ static int hsan_start_rings(struct hsan_pie *priv, struct net_device *ndev)
+ {
+ 	void __iomem *pie = priv->pie;
+@@ -1269,6 +1447,7 @@
+ 		    PIE_RING_COUNT, sizeof(*priv->tx_ring), &priv->tx_dma,
+ 		    &priv->rx_dma, first, priv->rx_head);
+ 	napi_enable(&priv->napi);
++	hsan_rx_irq_start(priv, ndev);
+ 	hsan_start_poll(priv, ndev, ns_to_ktime(PIE_POLL_NS));
+ 	return 0;
+ }
+@@ -1327,6 +1506,7 @@
+ 	netif_tx_disable(ndev);
+ 
+ 	if (!--priv->users) {
++		hsan_rx_irq_stop(priv);
+ 		hrtimer_cancel(&priv->timer);
+ 		napi_disable(&priv->napi);
+ 		if (readl_poll_timeout(priv->tx_regs + PIE_TX_READ, value,
+@@ -1387,6 +1567,9 @@
+ 	"woe_tx_posted", "woe_tx_reclaimed",
+ 	"woe_rx_ethernet", "woe_rx_raw", "woe_rx_dropped",
+ 	"pie_rx_consumer", "pie_rx_producer", "pie_rx_doorbell",
++	"pie_rx_irq_active", "pie_rx_irq_events", "pie_rx_irq_acks",
++	"pie_rx_irq_napi_wakes", "pie_rx_irq_timer_wakes",
++	"pie_rx_irq_unexpected", "pie_rx_irq_fallbacks",
+ };
+ 
+ static int hsan_get_sset_count(struct net_device *ndev, int set)
+@@ -1414,6 +1597,7 @@
+ 	struct hsan_port *port = netdev_priv(ndev);
+ 	struct hsan_pie *priv = port->pie;
+ 	unsigned int i;
++	unsigned long flags;
+ 
+ 	spin_lock_bh(&priv->lock);
+ 	*data++ = priv->tx_wraps;
+@@ -1432,6 +1616,16 @@
+ 	*data++ = readl(priv->rx_regs + PIE_RX_READ) & PIE_RING_MASK;
+ 	*data++ = readl(priv->rx_regs + PIE_RX_WRITE);
+ 	spin_unlock_bh(&priv->lock);
++
++	spin_lock_irqsave(&priv->rx_irq_lock, flags);
++	*data++ = priv->rx_irq_running;
++	*data++ = priv->rx_irq_events;
++	*data++ = priv->rx_irq_acks;
++	*data++ = priv->rx_irq_napi_wakes;
++	*data++ = priv->rx_irq_timer_wakes;
++	*data++ = priv->rx_irq_unexpected;
++	*data++ = priv->rx_irq_fallbacks;
++	spin_unlock_irqrestore(&priv->rx_irq_lock, flags);
+ 
+ 	for (i = 0; i < ARRAY_SIZE(hsan_mac_counters); i++)
+ 		*data++ = lo_hi_readq(port->mac + hsan_mac_counters[i].offset);
+@@ -5018,6 +5212,39 @@
+ 	netif_napi_del(&priv->napi);
+ }
+ 
++static void hsan_rx_irq_request(struct platform_device *pdev, struct hsan_pie *priv)
++{
++	struct device *dev = &pdev->dev;
++	struct irq_data *irq_data;
++	int irq, ret;
++
++	if (!hsan_rx_irq)
++		return;
++	if (priv->rx_channel != 0) {
++		dev_warn(dev, "PIE RX IRQ requires channel 0; using timer polling\n");
++		goto fallback;
++	}
++
++	irq = platform_get_irq_byname_optional(pdev, "pie-rx0");
++	irq_data = irq > 0 ? irq_get_irq_data(irq) : NULL;
++	if (!irq_data || irqd_to_hwirq(irq_data) != PIE_RX_IRQ_HWIRQ ||
++	    irq_get_trigger_type(irq) != IRQ_TYPE_LEVEL_HIGH) {
++		dev_warn(dev, "PIE RX IRQ expects level-high INTID 90; using timer polling\n");
++		goto fallback;
++	}
++	ret = devm_request_irq(dev, irq, hsan_rx_interrupt, IRQF_NO_AUTOEN,
++			       "hsan-pie-rx0", priv);
++	if (ret) {
++		dev_warn(dev, "PIE RX IRQ request failed (%d); using timer polling\n", ret);
++		goto fallback;
++	}
++	priv->rx_irq = irq;
++	return;
++
++fallback:
++	priv->rx_irq_fallbacks++;
++}
++
+ static int hsan_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -5043,6 +5270,7 @@
+ 	if (!priv)
+ 		return -ENOMEM;
+ 	spin_lock_init(&priv->lock);
++	spin_lock_init(&priv->rx_irq_lock);
+ 	hrtimer_setup(&priv->timer, hsan_poll_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+ 
+ 	if (of_property_read_u32(dev->of_node, "hisilicon,port", &port) ||
+@@ -5151,6 +5379,7 @@
+ 	ret = devm_add_action_or_reset(dev, hsan_delete_napi, priv);
+ 	if (ret)
+ 		return ret;
++	hsan_rx_irq_request(pdev, priv);
+ 	if (dual) {
+ 		ret = hsan_connect_port(dev, priv->ports[1]);
+ 		if (ret)

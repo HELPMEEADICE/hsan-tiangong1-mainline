@@ -1,0 +1,109 @@
+--- a/drivers/hwmon/hsan-bosa-ro.c
++++ b/drivers/hwmon/hsan-bosa-ro.c
+@@ -154,19 +154,28 @@
+ 	return (ret & BOSA_SOFT_DISABLED) ? ret : -EIO;
+ }
+ 
++static int bosa_tx_monitor_zero(struct i2c_client *client)
++{
++	u8 monitor[2 * sizeof(u16)];
++	int ret;
++
++	ret = bosa_read(client, BOSA_TX_MONITOR_START, monitor, sizeof(monitor));
++	if (ret)
++		return ret;
++
++	return get_unaligned_be32(monitor) ? -EIO : 0;
++}
++
+ static int bosa_check_tx_gates(struct i2c_client *client, u8 *status)
+ {
+-	u8 monitor[2 * sizeof(u16)];
+ 	int ret;
+ 
+ 	ret = bosa_locked_status(client);
+ 	if (ret < 0)
+ 		return ret;
+-	ret = bosa_read(client, BOSA_TX_MONITOR_START, monitor, sizeof(monitor));
+-	if (ret)
+-		return ret;
+-	if (get_unaligned_be32(monitor))
+-		return -EIO;
++	ret = bosa_tx_monitor_zero(client);
++	if (ret)
++		return ret;
+ 	ret = bosa_locked_status(client);
+ 	if (ret < 0)
+ 		return ret;
+@@ -404,6 +413,55 @@
+ 		dev_info(&bosa->a2->dev,
+ 			 "PON TX gates %s: GPIO A[2] mux=1 input high, A2 0x6e=0x%02x, bias=0000, power=0000, NNI reset=0x%08x sds_tx=asserted\n",
+ 			 phase, status, reset);
++	return 0;
++}
++
++static int bosa_pon_restore_soft_disable(struct hsan_bosa *bosa)
++{
++	struct i2c_client *client = bosa->a2;
++	const u8 command[] = { BOSA_STATUS, BOSA_SOFT_DISABLED };
++	int ret;
++
++	ret = hsan_bosa_guard(&client->dev, false);
++	if (ret)
++		return ret;
++	if (readl(bosa->nni + PON_NNI_RESET) & PON_RESET_SDS_TX)
++		return -EIO;
++	ret = bosa_read_status(client);
++	if (ret < 0)
++		return ret;
++	if (ret & BOSA_SOFT_DISABLED)
++		return 0;
++	/* Only the observed cold-reset value is safe to replace as a byte. */
++	if (ret)
++		return -EIO;
++
++	ret = bosa_tx_monitor_zero(client);
++	if (ret)
++		return ret;
++	ret = hsan_bosa_guard(&client->dev, false);
++	if (ret)
++		return ret;
++	if (readl(bosa->nni + PON_NNI_RESET) & PON_RESET_SDS_TX)
++		return -EIO;
++
++	ret = i2c_master_send(client, command, sizeof(command));
++	if (ret != sizeof(command))
++		return ret < 0 ? ret : -EIO;
++	msleep(100);
++
++	ret = bosa_read_status(client);
++	if (ret != BOSA_SOFT_DISABLED)
++		return ret < 0 ? ret : -EIO;
++	ret = bosa_tx_monitor_zero(client);
++	if (ret)
++		return ret;
++	ret = bosa_read_status(client);
++	if (ret != BOSA_SOFT_DISABLED)
++		return ret < 0 ? ret : -EIO;
++
++	dev_info(&client->dev,
++		 "PON cold-boot soft-disable restored: A2 0x6e=0x00 -> 0x40, readback=0x40/0x40\n");
+ 	return 0;
+ }
+ 
+@@ -864,7 +922,14 @@
+ 	ret = bosa_pon_prepare(bosa);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "PON resource preparation failed\n");
+-	ret = bosa_probe_tx_check(client, "before DDM");
++	if (bosa->nni) {
++		ret = bosa_pon_restore_soft_disable(bosa);
++		if (ret)
++			return dev_err_probe(dev, ret, "PON cold-boot soft-disable check failed\n");
++		ret = bosa_pon_gates(bosa, "before DDM");
++	} else {
++		ret = bosa_probe_tx_check(client, "before DDM");
++	}
+ 	if (ret)
+ 		return ret;
+ 	ret = bosa_collect_adc(client, &adc);

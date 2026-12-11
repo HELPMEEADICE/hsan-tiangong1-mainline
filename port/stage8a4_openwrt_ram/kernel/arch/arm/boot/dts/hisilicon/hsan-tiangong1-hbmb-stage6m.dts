@@ -1,0 +1,49 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include "hsan-tiangong1-hbmb-stage6k-ingress.dts"
+
+&pie {
+	reg = <0x12080000 0x10000>, <0x14400000 0x10000>,
+	      <0x14600000 0x1000>, <0x15200000 0x1000>,
+	      <0x15000000 0x1000>, <0x15100000 0x1000>,
+	      <0x16100000 0x61000>, <0x16400000 0x43c00>,
+	      <0x15280000 0x1000>, <0x14480000 0x10000>,
+	      <0x16280000 0x41000>, <0x164d9000 0x4000>,
+	      <0x16201000 0x5c>, <0x16200090 0x10>,
+	      <0x16080704 0x4>, <0x160c00a0 0x10>,
+	      <0x16480538 0x3c>, <0x160c0010 0x10>, <0x16300070 0x4>,
+	      <0x15080580 0x4>, <0x16458000 0x1000>;
+	reg-names = "pie", "gemac", "mdio", "eqm", "datapath",
+		    "fam", "ifc", "opp", "eps", "gemac3", "napt", "napt-actions",
+		    "l3-diag-counts", "l3-ingress-config", "pa-parser-config", "pa-port10",
+		    "woe-sta-map", "woe-pa-port", "woe-ofc-control", "woe-ips-control",
+		    "woe-opp-dp33";
+};
+
+&{/wifi@20000000} {
+	reg = <0x20000000 0xb0000>, <0x23000000 0xb0000>,
+	      <0x24000000 0xa0000>, <0x26000000 0x200000>,
+	      <0x10113600 0x4>, <0x10100800 0x4>,
+	      <0x10100c50 0x4>, <0x27000000 0x400000>,
+	      <0x17500000 0x25800>, <0x17100000 0x40000>,
+	      <0x17400000 0x7000>, <0x17800000 0x9000>,
+	      <0x17000000 0x3000>, <0x152ed000 0x200>,
+	      <0x16480530 0x8>, <0x164e1000 0x20>;
+	reg-names = "tcm-load", "tcm", "packet-ram", "wifi-peri",
+		    "host-irq", "chip-id", "chip-config", "ddr-acp",
+		    "cop-sram", "quark-imem", "cop", "mqoe", "quark", "woe-eps",
+		    "woe-pub", "woe-vap";
+	interrupts = <GIC_SPI 101 IRQ_TYPE_LEVEL_HIGH>,
+		     <GIC_SPI 102 IRQ_TYPE_LEVEL_HIGH>,
+		     <GIC_SPI 75 IRQ_TYPE_LEVEL_HIGH>,
+		     <GIC_SPI 72 IRQ_TYPE_LEVEL_HIGH>,
+		     <GIC_SPI 73 IRQ_TYPE_LEVEL_HIGH>,
+		     <GIC_SPI 122 IRQ_TYPE_LEVEL_HIGH>;
+	interrupt-names = "mailbox-rx", "mailbox-ack", "mac-tx-ba", "mac-rx-0", "mac-rx-1",
+			  "woe-mqoe";
+	hisilicon,woe-memory-region = <&{/reserved-memory/fermion@99800000}>;
+	local-mac-address = [ae 8a 60 4b 25 e8];
+};
+
+#include "hsan-tiangong1-hbmb-stage7a3.dtsi"
+
+#include "hsan-tiangong1-hbmb-stage7b2.dtsi"

@@ -30,6 +30,9 @@ Stage 7a–7b-2 推进 PON/BOSA 只读诊断与 GPON 接收：无光纤 RAM 台�
 
 Stage 8a 完成 OpenWrt 25.12.0 纯 RAM 启动，并在实机验证 UCI 无线、firewall4 硬件卸载与只读 NAND 审计。构建和复测依赖此前封存的构建输入及台架环境。
 
+Stage 8a-2–8a-5 增加 LuCI、VLAN 和双射频支持，并开展无线及有线性能实验。Stage 8a-5 的候选仍是 RAM 测试镜像：CH6 下行、有线接收零丢包及双口场景尚未完成验收。
+
+- [Stage 8a-2–8a-5 实验进展与限制](docs/stage8a2-8a5.md)
 - [Stage 8a OpenWrt RAM 构建与实机结果](docs/stage8a-openwrt.md)
 - [Stage 7 PON/BOSA 与 GPON 接收实验](docs/stage7-pon.md)
 - [Stage 6v 多流硬件卸载与实机结果](docs/stage6v-multiflow.md)

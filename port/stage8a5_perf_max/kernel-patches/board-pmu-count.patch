@@ -1,0 +1,13 @@
+--- a/arch/arm/boot/dts/hisilicon/hsan-tiangong1-hbmb-stage6m.dts
++++ b/arch/arm/boot/dts/hisilicon/hsan-tiangong1-hbmb-stage6m.dts
+@@ -10,6 +10,10 @@
+ 		/* Keep the existing board DTB phandles stable for A/B. */
+ 		phandle = <0x13>;
+ 	};
++
++	pmu {
++		compatible = "arm,cortex-a9-pmu";
++	};
+ };
+ 
+ &{/cpus/cpu@0} {

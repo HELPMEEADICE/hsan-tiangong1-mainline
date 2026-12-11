@@ -1,0 +1,62 @@
+--- a/drivers/net/wireless/hisilicon/hsan-wifi/boot.c
++++ b/drivers/net/wireless/hisilicon/hsan-wifi/boot.c
+@@ -4240,6 +4240,10 @@
+ module_param_named(band0_sta_ampdu, tg1_band0_sta_ampdu, bool, 0444);
+ MODULE_PARM_DESC(band0_sta_ampdu, "Preserve the captured Band 0 AX211 HT A-MPDU parameters");
+ 
++static bool tg1_band0_sta_ampdu_only;
++module_param_named(band0_sta_ampdu_only, tg1_band0_sta_ampdu_only, bool, 0444);
++MODULE_PARM_DESC(band0_sta_ampdu_only, "Allow Band 0 HT A-MPDU parameters with WID 2001 disabled");
++
+ static int tg1_sync_band0_sta_info(struct tg1_wifi *wifi, const u8 *mac,
+ 				 const struct station_parameters *params, u8 *rates)
+ {
+@@ -4266,26 +4270,30 @@
+ 
+ 	if (!ht || FIELD_GET(IEEE80211_HT_AMPDU_PARM_FACTOR, ht->ampdu_params_info) != 3 ||
+ 	    FIELD_GET(IEEE80211_HT_AMPDU_PARM_DENSITY, ht->ampdu_params_info) != 5) {
+-		dev_info_ratelimited(wifi->dev, "WID 2001 peer %u skipped (HT A-MPDU parameters %#x)\n",
++		dev_info_ratelimited(wifi->dev, "Band 0 HE20 peer %u skipped (HT A-MPDU parameters %#x)\n",
+ 				     id, ht ? ht->ampdu_params_info : 0);
+ 		return 0;
+ 	}
+ 
+ 	user_info[2] = 3;
+ 	user_info[3] = 5;
+-	put_unaligned_le16(id, user_info);
+-	err = tg1_configure_vap(wifi, wifi->ap_id, TG1_CFG_STA_INFO, user_info, sizeof(user_info));
+-	if (err)
+-		return err;
++	if (tg1_band0_sta_info) {
++		put_unaligned_le16(id, user_info);
++		err = tg1_configure_vap(wifi, wifi->ap_id, TG1_CFG_STA_INFO,
++					user_info, sizeof(user_info));
++		if (err)
++			return err;
++	}
+ 
+ 	if (tg1_band0_sta_ampdu) {
+ 		/* WID 2005 and HCC 0/12 both overwrite the peer's HT handle. */
+ 		rates[143] = user_info[2];
+ 		rates[144] = user_info[3];
+-		dev_info(wifi->dev, "Band 0 HE20 peer %u preserving HT A-MPDU factor %u density %u\n",
+-			 id, rates[143], rates[144]);
+-	}
+-	dev_info(wifi->dev, "WID 2001 submitted for Band 0 HE20 peer %u before station rates\n", id);
++		dev_info(wifi->dev, "Band 0 HE20 peer %u preserving HT A-MPDU factor %u density %u%s\n",
++			 id, rates[143], rates[144], tg1_band0_sta_info ? "" : " via station rates only");
++	}
++	if (tg1_band0_sta_info)
++		dev_info(wifi->dev, "WID 2001 submitted for Band 0 HE20 peer %u before station rates\n", id);
+ 	return 0;
+ }
+ 
+@@ -4343,7 +4351,7 @@
+ 	err = tg1_send_sync(wifi, frame, sizeof(frame));
+ 	if (!err) {
+ 		/* The stock association state precedes WID 2005 and the final WID 2002. */
+-		if (tg1_band0_sta_info)
++		if (tg1_band0_sta_info || (tg1_band0_sta_ampdu && tg1_band0_sta_ampdu_only))
+ 			err = tg1_sync_band0_sta_info(wifi, mac, params, rates);
+ 		if (!err)
+ 			err = tg1_sync_sta_rates(wifi, rates);

@@ -1,0 +1,27 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+
+[ -f /overlay/.hsan-stage8a ] || exit 1
+[ "$(board_name)" = 'hsan,tiangong1-hbmb' ] || exit 1
+
+lan_port=$(jsonfilter -i /etc/board.json -e '@.network.lan.device') || exit 1
+lan_vlan=$(jsonfilter -i /etc/board.json -e '@.network.lan.vlan') || exit 1
+[ "$lan_port" = 'eth1' ] && [ "$lan_vlan" = '1' ] || exit 1
+[ "$(uci -q get 'network.@device[0].name')" = 'br-lan' ] || exit 1
+
+# config_generate creates the LAN bridge. Configure only its native VLAN so
+# WAN and the fixed WLAN netdev remain routed interfaces.
+uci -q del_list network.lan.ipaddr='192.0.2.1/24'
+uci -q delete network.lan_vlan
+uci -q batch <<-EOF || exit 1
+	set network.@device[0].vlan_filtering='1'
+	set network.lan_vlan='bridge-vlan'
+	set network.lan_vlan.device='br-lan'
+	set network.lan_vlan.vlan='$lan_vlan'
+	add_list network.lan_vlan.ports='$lan_port:u*'
+	set network.lan.device='br-lan.$lan_vlan'
+	add_list network.lan.ipaddr='192.0.2.1/24'
+	commit network
+EOF
+
+cp /etc/hsan-stage8a/firewall /etc/hsan-stage8a/dhcp /etc/config/

@@ -1,0 +1,78 @@
+--- a/drivers/net/ethernet/hisilicon/hsan-pie.c
++++ b/drivers/net/ethernet/hisilicon/hsan-pie.c
+@@ -101,2 +101,3 @@
+ #define PIE_RX_PREFIX_BYTES	16
++#define PIE_RX_REFILL_BATCH	4
+ #define PIE_RX_SOURCE_PORT	GENMASK(15, 11)
+@@ -217,2 +218,4 @@
+ 	u64 inactive_port;
++	u64 rx_refill_doorbells;
++	u64 rx_refill_descs;
+ 	unsigned int tx_peak;
+@@ -230,2 +233,6 @@
+ MODULE_PARM_DESC(woe_tx_ch1, "Use PIE TX channel 1 for the shared WOE bench ring");
++static bool hsan_rx_batch_doorbell;
++module_param_named(rx_batch_doorbell, hsan_rx_batch_doorbell, bool, 0400);
++MODULE_PARM_DESC(rx_batch_doorbell, "Batch wired RX descriptor refill notifications (boot only)");
++
+ static bool hsan_woe_rx_full;
+@@ -565,2 +572,9 @@
+ 
++static void hsan_rx_publish_refill(struct hsan_pie *priv, unsigned int last)
++{
++	/* All slots through last are armed before advancing both cursors. */
++	dma_wmb();
++	writel((priv->rx_head << 16) | last, priv->rx_regs + PIE_RX_WRITE);
++}
++
+ static int hsan_rx_poll(struct hsan_pie *priv, int budget)
+@@ -571,2 +585,3 @@
+ 	int done = 0;
++	unsigned int pending = 0, last = 0, doorbells = 0;
+ 
+@@ -615,2 +630,8 @@
+ 		if (woe_source) {
++			/* Keep the existing WOE receive and refill boundary. */
++			if (pending) {
++				hsan_rx_publish_refill(priv, last);
++				doorbells++;
++				pending = 0;
++			}
+ 			hsan_woe_rx_poll(priv, desc, slot, dma_len, bad_desc);
+@@ -654,4 +675,11 @@
+ 		hsan_rx_arm(priv, slot);
+-		dma_wmb();
+-		writel((priv->rx_head << 16) | slot, rx + PIE_RX_WRITE);
++		last = slot;
++		pending++;
++		if (!hsan_rx_batch_doorbell || woe_source || bad_desc || !port ||
++		    pending >= PIE_RX_REFILL_BATCH ||
++		    priv->rx_head == producer || done + 1 == budget) {
++			hsan_rx_publish_refill(priv, last);
++			doorbells++;
++			pending = 0;
++		}
+ 		if (skb)
+@@ -661,2 +689,13 @@
+ 
++	/* A device-owned descriptor can end the poll before the batch fills. */
++	if (pending) {
++		hsan_rx_publish_refill(priv, last);
++		doorbells++;
++	}
++	if (done) {
++		spin_lock(&priv->lock);
++		priv->rx_refill_doorbells += doorbells;
++		priv->rx_refill_descs += done;
++		spin_unlock(&priv->lock);
++	}
+ 	return done;
+@@ -1345,2 +1384,3 @@
+ 	"pie_bad_desc", "pie_unknown_source", "pie_inactive_source",
++	"pie_rx_refill_doorbells", "pie_rx_refill_descs",
+ 	"woe_tx_posted", "woe_tx_reclaimed",
+@@ -1384,2 +1424,4 @@
+ 	*data++ = priv->inactive_port;
++	*data++ = priv->rx_refill_doorbells;
++	*data++ = priv->rx_refill_descs;
+ 	*data++ = priv->woe_tx_posted;

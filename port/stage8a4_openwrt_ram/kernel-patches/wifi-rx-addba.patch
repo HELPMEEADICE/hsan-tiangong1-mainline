@@ -1,0 +1,13 @@
+--- a/drivers/net/wireless/hisilicon/hsan-wifi/boot.c
++++ b/drivers/net/wireless/hisilicon/hsan-wifi/boot.c
+@@ -4226,8 +4226,9 @@ static int tg1_ba_send_addba(struct tg1_wifi *wifi, struct tg1_station *sta, u8 act
+ 	} else {
+ 		put_unaligned_le16(status, body + 3);
+ 		put_unaligned_le16(parameters, body + 5);
+-		put_unaligned_le16(status, context + 8);
++		/* WCPU reads a byte at +9 to decide whether to install RX BA. */
++		context[9] = status;
+ 		put_unaligned_le16(ssn, context + 10);
+ 		context[19] = 2;
+ 	}
+ 	return tg1_send_sync(wifi, message, sizeof(message));

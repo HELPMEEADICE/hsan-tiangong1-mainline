@@ -1,0 +1,145 @@
+--- a/drivers/net/ethernet/hisilicon/hsan-pie.c
++++ b/drivers/net/ethernet/hisilicon/hsan-pie.c
+@@ -231,6 +231,7 @@
+ 	u64 inactive_port;
+ 	u64 rx_refill_doorbells;
+ 	u64 rx_refill_descs;
++	u64 rx_aligned_copy_packets;
+ 	unsigned int tx_peak;
+ 	unsigned int rx_peak;
+ 	bool initialized;
+@@ -247,6 +248,10 @@
+ static bool hsan_rx_batch_doorbell;
+ module_param_named(rx_batch_doorbell, hsan_rx_batch_doorbell, bool, 0400);
+ MODULE_PARM_DESC(rx_batch_doorbell, "Batch wired RX descriptor refill notifications (boot only)");
++
++static bool hsan_rx_copy_unroll64;
++module_param_named(rx_copy_unroll64, hsan_rx_copy_unroll64, bool, 0400);
++MODULE_PARM_DESC(rx_copy_unroll64, "Use unrolled scalar copy for aligned inline wired RX (boot only)");
+ 
+ static bool hsan_woe_rx_full;
+ module_param_named(woe_rx_full, hsan_woe_rx_full, bool, 0400);
+@@ -602,6 +607,78 @@
+ 	writel((priv->rx_head << 16) | last, priv->rx_regs + PIE_RX_WRITE);
+ }
+ 
++#if defined(CONFIG_ARM) && defined(CONFIG_CPU_V7) && !defined(CONFIG_THUMB2_KERNEL)
++/* ARM state. Both pointers are 2 modulo 4 and point to normal memory. */
++static noinline void
++hsan_rx_copy_unrolled(void *destination, const void *source, unsigned int length)
++{
++	asm volatile(
++		"cmp %[left], #2\n"
++		"blo 5f\n"
++		"ldrh r3, [%[src]], #2\n"
++		"strh r3, [%[dst]], #2\n"
++		"sub %[left], %[left], #2\n"
++		"subs %[left], %[left], #64\n"
++		"blo 2f\n"
++		"1:\n"
++		"ldmia %[src]!, {r3-r10}\n"
++		"stmia %[dst]!, {r3-r10}\n"
++		"ldmia %[src]!, {r3-r10}\n"
++		"stmia %[dst]!, {r3-r10}\n"
++		"subs %[left], %[left], #64\n"
++		"bhs 1b\n"
++		"2:\n"
++		"adds %[left], %[left], #32\n"
++		"ldmhs %[src]!, {r3-r10}\n"
++		"stmhs %[dst]!, {r3-r10}\n"
++		"addlo %[left], %[left], #32\n"
++		"subs %[left], %[left], #4\n"
++		"blo 4f\n"
++		"3:\n"
++		"ldr r3, [%[src]], #4\n"
++		"str r3, [%[dst]], #4\n"
++		"subs %[left], %[left], #4\n"
++		"bhs 3b\n"
++		"4:\n"
++		"adds %[left], %[left], #2\n"
++		"ldrhhs r3, [%[src]], #2\n"
++		"strhhs r3, [%[dst]], #2\n"
++		"addlo %[left], %[left], #2\n"
++		"5:\n"
++		"tst %[left], #1\n"
++		"ldrbne r3, [%[src]]\n"
++		"strbne r3, [%[dst]]\n"
++		: [dst] "+&r" (destination), [src] "+&r" (source), [left] "+&r" (length)
++		:
++		: "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "cc", "memory");
++}
++#endif
++
++static bool hsan_rx_copy_unroll64_enabled(const struct hsan_pie *priv)
++{
++#if defined(CONFIG_ARM) && defined(CONFIG_CPU_V7) && !defined(CONFIG_THUMB2_KERNEL)
++	return hsan_rx_copy_unroll64 && priv->rx_channel == 0 &&
++	       priv->rx_headroom == 130;
++#else
++	return false;
++#endif
++}
++
++static __always_inline bool hsan_rx_copy_payload(struct sk_buff *skb, const void *source,
++				 unsigned int length, bool try_aligned)
++{
++#if defined(CONFIG_ARM) && defined(CONFIG_CPU_V7) && !defined(CONFIG_THUMB2_KERNEL)
++	/* Only validated inline Ethernet frames reach the candidate path. */
++	if (try_aligned && length >= 512 && ((unsigned long)source & 3) == 2 &&
++	    ((unsigned long)skb_tail_pointer(skb) & 3) == 2) {
++		hsan_rx_copy_unrolled(skb_put(skb, length), source, length);
++		return true;
++	}
++#endif
++	skb_put_data(skb, source, length);
++	return false;
++}
++
+ static int hsan_rx_poll(struct hsan_pie *priv, int budget)
+ {
+ 	void __iomem *rx = priv->rx_regs;
+@@ -609,6 +686,8 @@
+ 	unsigned int backlog = (producer - priv->rx_head) & PIE_RING_MASK;
+ 	int done = 0;
+ 	unsigned int pending = 0, last = 0, doorbells = 0;
++	bool try_aligned = hsan_rx_copy_unroll64_enabled(priv);
++	unsigned int unrolled_copies = 0;
+ 
+ 	spin_lock(&priv->lock);
+ 	priv->rx_peak = max(priv->rx_peak, backlog);
+@@ -679,7 +758,9 @@
+ 				skb->dev = port->ndev;
+ 				if (inline_prefix)
+ 					hsan_rx_prefix(skb, desc);
+-				skb_put_data(skb, priv->rx_buf + hsan_rx_offset(priv, slot), dma_len);
++				unrolled_copies += hsan_rx_copy_payload(skb,
++					priv->rx_buf + hsan_rx_offset(priv, slot), dma_len,
++					try_aligned && inline_prefix);
+ 				skb->protocol = eth_type_trans(skb, port->ndev);
+ 				port->stats.rx_packets++;
+ 				port->stats.rx_bytes += length;
+@@ -721,6 +802,8 @@
+ 		spin_lock(&priv->lock);
+ 		priv->rx_refill_doorbells += doorbells;
+ 		priv->rx_refill_descs += done;
++		if (unrolled_copies)
++			priv->rx_aligned_copy_packets += unrolled_copies;
+ 		spin_unlock(&priv->lock);
+ 	}
+ 	return done;
+@@ -1599,6 +1682,7 @@
+ 	"pie_tx_ring_peak", "pie_rx_ring_peak",
+ 	"pie_bad_desc", "pie_unknown_source", "pie_inactive_source",
+ 	"pie_rx_refill_doorbells", "pie_rx_refill_descs",
++	"pie_rx_copy_unrolled_packets",
+ 	"woe_tx_posted", "woe_tx_reclaimed",
+ 	"woe_rx_ethernet", "woe_rx_raw", "woe_rx_dropped",
+ 	"pie_tx_ipv4_tcp_csum", "pie_tx_ipv4_udp_csum",
+@@ -1642,6 +1726,7 @@
+ 	*data++ = priv->inactive_port;
+ 	*data++ = priv->rx_refill_doorbells;
+ 	*data++ = priv->rx_refill_descs;
++	*data++ = priv->rx_aligned_copy_packets;
+ 	*data++ = priv->woe_tx_posted;
+ 	*data++ = priv->woe_tx_reclaimed;
+ 	*data++ = priv->woe_rx_ethernet;

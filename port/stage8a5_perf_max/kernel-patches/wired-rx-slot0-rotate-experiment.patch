@@ -1,0 +1,230 @@
+--- a/drivers/net/ethernet/hisilicon/hsan-pie.c
++++ b/drivers/net/ethernet/hisilicon/hsan-pie.c
+@@ -109,6 +109,8 @@
+ #define PIE_BUFFER_SIZE		2048
+ #define PIE_WOE_TX_HEADROOM	2
+ #define PIE_RX_PREFIX_BYTES	16
++#define PIE_RX_SLOT0_DMA_LEN	(ETH_FRAME_LEN - PIE_RX_PREFIX_BYTES)
++#define PIE_RX_SLOT0_FLIPS	64
+ #define PIE_RX_REFILL_BATCH	4
+ #define PIE_RX_SOURCE_PORT	GENMASK(15, 11)
+ #define PIE_RX_REASON		GENMASK(6, 0)
+@@ -172,6 +174,18 @@
+ struct hsan_woe_rx_handler {
+ 	hsan_pie_woe_receive_t receive;
+ 	void *context;
++};
++
++struct hsan_rx_slot0 {
++	unsigned int flips;
++	unsigned int verified[2];
++	unsigned int old_touched;
++	unsigned int bad_address;
++	unsigned int stale;
++	bool enabled;
++	bool extra;
++	bool armed;
++	bool fault;
+ };
+ 
+ struct hsan_pie {
+@@ -231,6 +245,7 @@
+ 	u64 inactive_port;
+ 	u64 rx_refill_doorbells;
+ 	u64 rx_refill_descs;
++	struct hsan_rx_slot0 rx_slot0;
+ 	unsigned int tx_peak;
+ 	unsigned int rx_peak;
+ 	bool initialized;
+@@ -247,6 +262,10 @@
+ static bool hsan_rx_batch_doorbell;
+ module_param_named(rx_batch_doorbell, hsan_rx_batch_doorbell, bool, 0400);
+ MODULE_PARM_DESC(rx_batch_doorbell, "Batch wired RX descriptor refill notifications (boot only)");
++
++static bool hsan_rx_slot0_rotate;
++module_param_named(rx_slot0_rotate, hsan_rx_slot0_rotate, bool, 0400);
++MODULE_PARM_DESC(rx_slot0_rotate, "Probe alternate coherent DMA addresses on wired RX slot 0 (boot only)");
+ 
+ static bool hsan_woe_rx_full;
+ module_param_named(woe_rx_full, hsan_woe_rx_full, bool, 0400);
+@@ -420,7 +439,91 @@
+ 
+ static unsigned int hsan_rx_offset(const struct hsan_pie *priv, unsigned int slot)
+ {
++	if (unlikely(!slot && priv->rx_slot0.extra))
++		slot = PIE_RING_COUNT;
+ 	return slot * priv->rx_stride + priv->rx_headroom;
++}
++
++static u8 *hsan_rx_slot0_buffer(const struct hsan_pie *priv, bool extra)
++{
++	return priv->rx_buf + priv->rx_headroom + (extra ? PIE_RING_COUNT * priv->rx_stride : 0);
++}
++
++static u32 hsan_rx_slot0_marker(const struct hsan_rx_slot0 *state, bool extra, bool tail)
++{
++	return 0xa93c600dU ^ (state->flips * 0x9e3779b9U) ^
++	       (extra ? 0xd4a06f82U : 0) ^ (tail ? 0x78603a91U : 0);
++}
++
++static void hsan_rx_slot0_stamp(struct hsan_pie *priv, bool extra, bool tail)
++{
++	u8 *p = hsan_rx_slot0_buffer(priv, extra);
++	u32 marker = hsan_rx_slot0_marker(&priv->rx_slot0, extra, tail);
++
++	if (tail)
++		p += PIE_RX_SLOT0_DMA_LEN - 2 * sizeof(u32);
++	put_unaligned_le32(marker, p);
++	put_unaligned_le32(~marker, p + sizeof(u32));
++}
++
++static unsigned int hsan_rx_slot0_marker_words(const struct hsan_pie *priv, bool extra, bool tail)
++{
++	const u8 *p = hsan_rx_slot0_buffer(priv, extra);
++	u32 marker = hsan_rx_slot0_marker(&priv->rx_slot0, extra, tail);
++
++	if (tail)
++		p += PIE_RX_SLOT0_DMA_LEN - 2 * sizeof(u32);
++	return (get_unaligned_le32(p) == marker) +
++	       (get_unaligned_le32(p + sizeof(u32)) == ~marker);
++}
++
++/* Call only for an armed slot with completed device ownership and dma_rmb(). */
++static bool hsan_rx_slot0_check(struct hsan_pie *priv, u32 address, unsigned int dma_len)
++{
++	struct hsan_rx_slot0 *state = &priv->rx_slot0;
++	bool old_touched, bad_address, stale;
++
++	old_touched = hsan_rx_slot0_marker_words(priv, !state->extra, false) != 2 ||
++		      hsan_rx_slot0_marker_words(priv, !state->extra, true) != 2;
++	bad_address = address != priv->rx_buf_dma + hsan_rx_offset(priv, 0);
++	stale = dma_len < 2 * sizeof(u32) ||
++		hsan_rx_slot0_marker_words(priv, state->extra, false) ||
++		(dma_len >= PIE_RX_SLOT0_DMA_LEN &&
++		 hsan_rx_slot0_marker_words(priv, state->extra, true));
++
++	spin_lock(&priv->lock);
++	state->armed = false;
++	state->old_touched += old_touched;
++	state->bad_address += bad_address;
++	state->stale += stale;
++	state->fault = old_touched || bad_address || stale;
++	spin_unlock(&priv->lock);
++	return !state->fault;
++}
++
++/* The current buffer has been consumed. The next hsan_rx_arm() publishes it. */
++static void hsan_rx_slot0_rearm(struct hsan_pie *priv, bool eligible, bool verified)
++{
++	struct hsan_rx_slot0 *state = &priv->rx_slot0;
++
++	if (state->fault) {
++		state->extra = false;
++		return;
++	}
++	if (!eligible)
++		return;
++	if (verified)
++		state->verified[state->extra]++;
++	if (state->flips >= PIE_RX_SLOT0_FLIPS)
++		return;
++
++	state->flips++;
++	state->extra = !state->extra;
++	hsan_rx_slot0_stamp(priv, false, false);
++	hsan_rx_slot0_stamp(priv, false, true);
++	hsan_rx_slot0_stamp(priv, true, false);
++	hsan_rx_slot0_stamp(priv, true, true);
++	state->armed = true;
+ }
+ 
+ static void hsan_rx_arm(struct hsan_pie *priv, unsigned int slot)
+@@ -622,7 +725,7 @@
+ 		struct hsan_port *port = NULL;
+ 		unsigned int dma_len, length, source;
+ 		u32 word2;
+-		bool inline_prefix;
++		bool inline_prefix, slot0_verified = false;
+ 		bool woe_source, bad_length, bad_desc;
+ 
+ 		if (status & PIE_DESC_OWN)
+@@ -643,6 +746,11 @@
+ 		bad_desc = bad_length ||
+ 			   le32_to_cpu(desc->words[1]) != priv->rx_buf_dma + hsan_rx_offset(priv, slot) ||
+ 			   (status & (PIE_TX_SOF | PIE_TX_EOF)) != (PIE_TX_SOF | PIE_TX_EOF);
++		if (unlikely(!slot && priv->rx_slot0.armed)) {
++			slot0_verified = hsan_rx_slot0_check(priv, le32_to_cpu(desc->words[1]),
++							    dma_len);
++			bad_desc |= !slot0_verified;
++		}
+ 		if (hsan_woe_bench && !woe_source &&
+ 		    (!port || FIELD_GET(PIE_RX_REASON, le32_to_cpu(desc->words[2])) == HSAN_WOE_RX_REASON_RAW) &&
+ 		    priv->woe_rx_unclassified < 16) {
+@@ -693,6 +801,12 @@
+ 		}
+ 
+ consume:
++		if (unlikely(!slot && priv->rx_slot0.enabled)) {
++			bool eligible = skb && inline_prefix && length == ETH_FRAME_LEN &&
++					(le32_to_cpu(desc->words[6]) >> 16) == ETH_P_IP;
++
++			hsan_rx_slot0_rearm(priv, eligible, slot0_verified);
++		}
+ 		priv->rx_head = (slot + 1) & PIE_RING_MASK;
+ 		if (!priv->rx_head)
+ 			priv->rx_wraps++;
+@@ -1453,6 +1567,8 @@
+ 	}
+ 
+ 	memset(priv->tx_ring, 0, PIE_RING_COUNT * sizeof(*priv->tx_ring));
++	/* Retain the selected buffer on reopen, but discard its old witness. */
++	priv->rx_slot0.armed = false;
+ 	for (i = 0; i < PIE_RING_COUNT; i++)
+ 		hsan_rx_arm(priv, i);
+ 
+@@ -1604,6 +1720,8 @@
+ 	"pie_tx_ipv4_tcp_csum", "pie_tx_ipv4_udp_csum",
+ 	"pie_rx_consumer", "pie_rx_producer", "pie_rx_doorbell",
+ 	"pie_tx_paged_skb_posted",
++	"pie_rx_slot0_flips", "pie_rx_slot0_verified_base", "pie_rx_slot0_verified_extra",
++	"pie_rx_slot0_old_touched", "pie_rx_slot0_bad_address", "pie_rx_slot0_stale",
+ };
+ 
+ static int hsan_get_sset_count(struct net_device *ndev, int set)
+@@ -1653,6 +1771,12 @@
+ 	*data++ = readl(priv->rx_regs + PIE_RX_READ) & PIE_RING_MASK;
+ 	*data++ = readl(priv->rx_regs + PIE_RX_WRITE);
+ 	*data++ = port->tx_paged_skb_posted;
++	*data++ = priv->rx_slot0.flips;
++	*data++ = priv->rx_slot0.verified[0];
++	*data++ = priv->rx_slot0.verified[1];
++	*data++ = priv->rx_slot0.old_touched;
++	*data++ = priv->rx_slot0.bad_address;
++	*data++ = priv->rx_slot0.stale;
+ 	spin_unlock_bh(&priv->lock);
+ 
+ 	for (i = 0; i < ARRAY_SIZE(hsan_mac_counters); i++)
+@@ -5322,6 +5446,13 @@
+ 	/* Stock maps its 2 KiB RX buffer after reserving 128 bytes and NET_IP_ALIGN. */
+ 	priv->rx_headroom = hsan_woe_bench && hsan_woe_rx_align ? 130 : 0;
+ 	priv->rx_stride = ALIGN(PIE_BUFFER_SIZE + priv->rx_headroom, 128);
++	if (hsan_rx_slot0_rotate) {
++		if (priv->rx_channel || priv->rx_headroom != 130 ||
++		    hsan_woe_rx_full || hsan_woe_rx_stock_post)
++			return dev_err_probe(dev, -EINVAL,
++					     "RX rotation requires aligned channel 0 SINGLE mode\n");
++		priv->rx_slot0.enabled = true;
++	}
+ 	if (hsan_woe_bench && hsan_woe_tx_ch1) {
+ 		priv->tx_regs += PIE_TX_CHANNEL_STRIDE;
+ 		dev_info(dev, "WOE bench shares PIE TX channel 1\n");
+@@ -5383,7 +5514,8 @@
+ 					    &priv->rx_dma, GFP_KERNEL);
+ 	priv->tx_buf = dmam_alloc_coherent(dev, PIE_RING_COUNT * PIE_BUFFER_SIZE,
+ 					   &priv->tx_buf_dma, GFP_KERNEL);
+-	priv->rx_buf = dmam_alloc_coherent(dev, PIE_RING_COUNT * priv->rx_stride,
++	priv->rx_buf = dmam_alloc_coherent(dev,
++					   (PIE_RING_COUNT + priv->rx_slot0.enabled) * priv->rx_stride,
+ 					   &priv->rx_buf_dma, GFP_KERNEL);
+ 	if (!priv->tx_ring || !priv->rx_ring || !priv->tx_buf || !priv->rx_buf)
+ 		return -ENOMEM;

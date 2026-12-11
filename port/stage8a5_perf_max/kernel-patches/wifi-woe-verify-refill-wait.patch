@@ -1,0 +1,80 @@
+--- a/drivers/net/wireless/hisilicon/hsan-wifi/woe-owner.c
++++ b/drivers/net/wireless/hisilicon/hsan-wifi/woe-owner.c
+@@ -51,8 +51,12 @@
+ #define QUARK_IRQ_ENABLE_LO	0x0824
+ #define QUARK_IRQ_ENABLE_HI	0x0854
+ #define QUARK_COLD_STATUS	0x000c7fff
++#define QUARK_THREAD_STATE	GENMASK(19, 18)
++#define QUARK_THREAD_RUNNING	BIT(18)
+ #define QUARK_THREAD_WAIT_MASK	0x000c7fff
+ #define QUARK_REFILL_WAIT	0x000814fe
++#define WOE_REFILL_POLL_US	50
++#define WOE_REFILL_TIMEOUT_US	20000
+ #define WOE_MAC_BA_PRODUCER	0x44504
+ #define WOE_MAC_BA_CONSUMER	0x44088
+ #define WOE_MQOE_TIMEOUT_STATUS	0x800
+@@ -524,6 +528,32 @@
+ 	return ret;
+ }
+ 
++static bool hsan_woe_refill_buffers_ready(const struct hsan_woe_free_sample *buffers)
++{
++	return buffers->producer[0] && buffers->producer[1] &&
++		buffers->first_word[0][0] >= 0x90400000 && buffers->first_word[0][0] < 0x92400000 &&
++		buffers->first_word[1][0] >= 0x90000000 && buffers->first_word[1][0] < 0x90400000;
++}
++
++static int hsan_woe_wait_refill(struct hsan_woe *owner, struct hsan_fermion_imem_status *sample)
++{
++	int ret, sample_err;
++
++	ret = read_poll_timeout(hsan_fermion_imem_snapshot, sample_err,
++				sample_err || !sample->threads_sampled ||
++				sample->pc[2] == U32_MAX ||
++				(sample->status[2] & QUARK_THREAD_STATE) != QUARK_THREAD_RUNNING,
++				WOE_REFILL_POLL_US, WOE_REFILL_TIMEOUT_US, true,
++				&owner->imem, sample);
++	if (sample_err)
++		return sample_err;
++	if (!sample->threads_sampled || sample->status[2] == U32_MAX || sample->pc[2] == U32_MAX)
++		return -EIO;
++	if (ret)
++		return ret;
++	return (sample->status[2] & QUARK_THREAD_WAIT_MASK) == QUARK_REFILL_WAIT ? 0 : -EAGAIN;
++}
++
+ int hsan_woe_verify(struct device *wlan)
+ {
+ 	struct hsan_fermion_imem_status sample;
+@@ -554,10 +584,28 @@
+ 		 buffers.producer[0], buffers.consumer[0], buffers.first_word[0][0], buffers.first_word[0][1],
+ 		 buffers.producer[1], buffers.consumer[1], buffers.first_word[1][0], buffers.first_word[1][1],
+ 		 readl(woe.imem.quark_regs + QUARK_IRQ_STATUS));
++	/* The first snapshot can catch thread 2 moving between refills. */
++	if (!woe.host_verified && hsan_woe_refill_buffers_ready(&buffers) &&
++	    (sample.status[2] & QUARK_THREAD_STATE) == QUARK_THREAD_RUNNING &&
++	    sample.pc[2] != U32_MAX) {
++		ret = hsan_woe_wait_refill(&woe, &sample);
++		if (ret) {
++			dev_warn(wlan, "WOE refill wait failed: %d thread=2 status=%08x npc=%04x\n",
++				 ret, sample.status[2], sample.pc[2]);
++			goto out;
++		}
++		ret = hsan_woe_ring_sample_band1(&woe.rings, &buffers);
++		if (ret)
++			goto out;
++		if (!hsan_woe_refill_buffers_ready(&buffers)) {
++			ret = -EAGAIN;
++			goto out;
++		}
++		dev_info(wlan, "WOE refill wait verified thread=2 status=%08x npc=%04x\n",
++			 sample.status[2], sample.pc[2]);
++	}
+ 	if ((sample.status[2] & QUARK_THREAD_WAIT_MASK) == QUARK_REFILL_WAIT &&
+-	    buffers.producer[0] && buffers.producer[1] &&
+-	    buffers.first_word[0][0] >= 0x90400000 && buffers.first_word[0][0] < 0x92400000 &&
+-	    buffers.first_word[1][0] >= 0x90000000 && buffers.first_word[1][0] < 0x90400000)
++	    hsan_woe_refill_buffers_ready(&buffers))
+ 		woe.host_verified = true;
+ out:
+ 	mutex_unlock(&woe_lock);

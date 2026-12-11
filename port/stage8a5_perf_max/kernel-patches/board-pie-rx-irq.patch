@@ -1,0 +1,11 @@
+--- a/arch/arm/boot/dts/hisilicon/hsan-tiangong1-hbmb-stage6m.dts
++++ b/arch/arm/boot/dts/hisilicon/hsan-tiangong1-hbmb-stage6m.dts
+@@ -2,6 +2,8 @@
+ #include "hsan-tiangong1-hbmb-stage6k-ingress.dts"
+ 
+ &pie {
++	interrupts = <GIC_SPI 58 IRQ_TYPE_LEVEL_HIGH>;
++	interrupt-names = "pie-rx0";
+ 	reg = <0x12080000 0x10000>, <0x14400000 0x10000>,
+ 	      <0x14600000 0x1000>, <0x15200000 0x1000>,
+ 	      <0x15000000 0x1000>, <0x15100000 0x1000>,

@@ -1,0 +1,69 @@
+--- a/drivers/net/ethernet/hisilicon/hsan-pie.c
++++ b/drivers/net/ethernet/hisilicon/hsan-pie.c
+@@ -1758,6 +1758,52 @@
+ 	return 0;
+ }
+ 
++/* The queue selector, its buffer profile and occupancy share the PIE lock. */
++static int hsan_woe_eqm_dump_gemac2_tail(struct hsan_pie *priv, struct device *dev)
++{
++	const unsigned int qid = 8 * HBMB_LAN2 + 1;
++	const unsigned int selector_byte = qid % 16;
++	void __iomem *eqm = priv->woe_eqm;
++	u32 row[HSAN_EQM_READ_WORDS], pool[HSAN_EQM_READ_WORDS];
++	u32 first_tail, last_tail;
++	u32 max_cells = 0, max_packets = 0, max_private = 0;
++	unsigned int selector, profile, i;
++	int ret;
++
++	ret = hsan_eqm_read(eqm, 16, qid / 16, row);
++	if (ret)
++		return ret;
++	selector = (row[selector_byte / 4] >> (8 * (selector_byte % 4))) & 0xff;
++	profile = selector & 0x3f;
++	ret = hsan_eqm_read(eqm, 17, profile, pool);
++	if (ret)
++		return ret;
++
++	ret = hsan_eqm_read(eqm, HSAN_EQM_QUEUE_COUNTERS, qid, row);
++	if (ret)
++		return ret;
++	first_tail = row[0];
++	for (i = 0; i < 8; i++) {
++		ret = hsan_eqm_read(eqm, HSAN_EQM_QUEUE_OCCUPANCY, qid, row);
++		if (ret)
++			return ret;
++		max_cells = max(max_cells, row[1] & 0x7fff);
++		max_packets = max(max_packets, row[2] & 0x7fff);
++		max_private = max(max_private, row[0] & 0x3ff);
++	}
++	ret = hsan_eqm_read(eqm, HSAN_EQM_QUEUE_COUNTERS, qid, row);
++	if (ret)
++		return ret;
++	last_tail = row[0];
++	dev_info(dev, "WOE EQM tail profile qid=%u selector=%02x qmc=%u raw=%08x/%08x/%08x/%08x/%08x global=%08x/%08x/%08x\n",
++		 qid, selector, profile, pool[0], pool[1], pool[2], pool[3], pool[4],
++		 readl(eqm + 0x18), readl(eqm + 0x38), readl(eqm + 0xa4));
++	dev_info(dev, "WOE EQM tail occupancy qid=%u sampled=%u max-cells=%u max-packets=%u max-private=%u tail-before=%u tail-after=%u tail-delta=%u\n",
++		 qid, i, max_cells, max_packets, max_private, first_tail,
++		 last_tail, last_tail - first_tail);
++	return 0;
++}
++
+ static int hsan_pie_woe_dump_queues(int (*watchdog_ready)(void *), void *context,
+ 				    bool gemac2)
+ {
+@@ -1808,8 +1854,12 @@
+ 			 qid, out, drop, row[0], row[1], row[2], row[3], row[4]);
+ 	}
+ 
+-	if (gemac2)
++	if (gemac2) {
++		ret = hsan_woe_eqm_dump_gemac2_tail(priv, dev);
++		if (ret)
++			dev_err(dev, "WOE EQM tail profile/occupancy read failed: %d\n", ret);
+ 		goto unlock;
++	}
+ 
+ 	for (qid = 0; qid < HSAN_EQM_QUEUE_COUNT; qid++) {
+ 		u32 cells, packets;

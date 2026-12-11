@@ -1,0 +1,139 @@
+--- a/drivers/net/ethernet/hisilicon/hsan-pie.c
++++ b/drivers/net/ethernet/hisilicon/hsan-pie.c
+@@ -234,6 +234,7 @@
+ 	u64 rx_refill_doorbells;
+ 	u64 rx_refill_descs;
+ 	u64 rx_aligned_copy_packets;
++	u64 rx_copy_peel32_packets;
+ 	unsigned int tx_peak;
+ 	unsigned int rx_peak;
+ 	bool initialized;
+@@ -258,6 +259,10 @@
+ static bool hsan_rx_skb_align;
+ module_param_named(rx_skb_align, hsan_rx_skb_align, bool, 0400);
+ MODULE_PARM_DESC(rx_skb_align, "Match wired RX skb payload and DMA burst alignment (boot only)");
++
++static bool hsan_rx_copy_peel32;
++module_param_named(rx_copy_peel32, hsan_rx_copy_peel32, bool, 0400);
++MODULE_PARM_DESC(rx_copy_peel32, "Align unrolled wired RX copy blocks to 32 bytes (boot only)");
+ 
+ static bool hsan_woe_rx_full;
+ module_param_named(woe_rx_full, hsan_woe_rx_full, bool, 0400);
+@@ -616,7 +621,8 @@
+ #if defined(CONFIG_ARM) && defined(CONFIG_CPU_V7) && !defined(CONFIG_THUMB2_KERNEL)
+ /* ARM state. Both pointers are 2 modulo 4 and point to normal memory. */
+ static noinline void
+-hsan_rx_copy_unrolled(void *destination, const void *source, unsigned int length)
++hsan_rx_copy_unrolled(void *destination, const void *source, unsigned int length,
++		      bool peel32)
+ {
+ 	asm volatile(
+ 		"cmp %[left], #2\n"
+@@ -624,6 +630,15 @@
+ 		"ldrh r3, [%[src]], #2\n"
+ 		"strh r3, [%[dst]], #2\n"
+ 		"sub %[left], %[left], #2\n"
++		/* With both input pointers 2 mod 32, 7 more words align the blocks. */
++		"cmp %[peel32], #0\n"
++		"beq 7f\n"
++		"cmp %[left], #28\n"
++		"blo 7f\n"
++		"ldmia %[src]!, {r3-r9}\n"
++		"stmia %[dst]!, {r3-r9}\n"
++		"sub %[left], %[left], #28\n"
++		"7:\n"
+ 		"subs %[left], %[left], #64\n"
+ 		"blo 2f\n"
+ 		"1:\n"
+@@ -659,7 +674,7 @@
+ 		"strb r3, [%[dst]]\n"
+ 		"6:\n"
+ 		: [dst] "+&r" (destination), [src] "+&r" (source), [left] "+&r" (length)
+-		:
++		: [peel32] "r" ((unsigned int)peel32)
+ 		: "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "cc", "memory");
+ }
+ #endif
+@@ -675,13 +690,20 @@
+ }
+ 
+ static __always_inline bool hsan_rx_copy_payload(struct sk_buff *skb, const void *source,
+-				 unsigned int length, bool try_aligned)
++						 unsigned int length, bool try_aligned,
++						 bool try_peel32, unsigned int *peeled_copies)
+ {
+ #if defined(CONFIG_ARM) && defined(CONFIG_CPU_V7) && !defined(CONFIG_THUMB2_KERNEL)
++	unsigned long dst = (unsigned long)skb_tail_pointer(skb);
++	unsigned long src = (unsigned long)source;
++
+ 	/* Only validated inline Ethernet frames reach the candidate path. */
+-	if (try_aligned && length >= 512 && ((unsigned long)source & 3) == 2 &&
+-	    ((unsigned long)skb_tail_pointer(skb) & 3) == 2) {
+-		hsan_rx_copy_unrolled(skb_put(skb, length), source, length);
++	if (try_aligned && length >= 512 && (src & 3) == 2 && (dst & 3) == 2) {
++		bool peel32 = try_peel32 && (src & 31) == 2 && (dst & 31) == 2;
++
++		hsan_rx_copy_unrolled(skb_put(skb, length), source, length, peel32);
++		if (peel32)
++			(*peeled_copies)++;
+ 		return true;
+ 	}
+ #endif
+@@ -720,7 +742,8 @@
+ 	bool try_aligned = hsan_rx_copy_unroll64_enabled(priv);
+ 	bool align_skb = hsan_rx_skb_align && priv->rx_channel == 0 &&
+ 			 priv->rx_headroom == 130;
+-	unsigned int unrolled_copies = 0;
++	bool try_peel32 = hsan_rx_copy_peel32 && try_aligned && align_skb;
++	unsigned int unrolled_copies = 0, peeled_copies = 0;
+ 
+ 	spin_lock(&priv->lock);
+ 	priv->rx_peak = max(priv->rx_peak, backlog);
+@@ -794,14 +817,18 @@
+ 			}
+ 			if (skb) {
+ 				const void *payload = priv->rx_buf + hsan_rx_offset(priv, slot);
+-
+-				if (align_frame && hsan_rx_skb_reserve_align(skb, payload, length))
++				bool skb_aligned = align_frame &&
++						   hsan_rx_skb_reserve_align(skb, payload, length);
++
++				if (skb_aligned)
+ 					port->rx_skb_align_packets++;
+ 				skb->dev = port->ndev;
+ 				if (inline_prefix)
+ 					hsan_rx_prefix(skb, desc);
+ 				unrolled_copies += hsan_rx_copy_payload(skb, payload, dma_len,
+-								      try_aligned && inline_prefix);
++								      try_aligned && inline_prefix,
++								      try_peel32 && skb_aligned,
++								      &peeled_copies);
+ 				skb->protocol = eth_type_trans(skb, port->ndev);
+ 				port->stats.rx_packets++;
+ 				port->stats.rx_bytes += length;
+@@ -845,6 +872,8 @@
+ 		priv->rx_refill_descs += done;
+ 		if (unrolled_copies)
+ 			priv->rx_aligned_copy_packets += unrolled_copies;
++		if (peeled_copies)
++			priv->rx_copy_peel32_packets += peeled_copies;
+ 		spin_unlock(&priv->lock);
+ 	}
+ 	return done;
+@@ -1728,7 +1757,7 @@
+ 	"woe_rx_ethernet", "woe_rx_raw", "woe_rx_dropped",
+ 	"pie_tx_ipv4_tcp_csum", "pie_tx_ipv4_udp_csum",
+ 	"pie_rx_consumer", "pie_rx_producer", "pie_rx_doorbell",
+-	"pie_tx_paged_skb_posted",
++	"pie_tx_paged_skb_posted", "pie_rx_copy_peel32_packets",
+ };
+ 
+ static int hsan_get_sset_count(struct net_device *ndev, int set)
+@@ -1780,6 +1809,7 @@
+ 	*data++ = readl(priv->rx_regs + PIE_RX_READ) & PIE_RING_MASK;
+ 	*data++ = readl(priv->rx_regs + PIE_RX_WRITE);
+ 	*data++ = port->tx_paged_skb_posted;
++	*data++ = priv->rx_copy_peel32_packets;
+ 	spin_unlock_bh(&priv->lock);
+ 
+ 	for (i = 0; i < ARRAY_SIZE(hsan_mac_counters); i++)
